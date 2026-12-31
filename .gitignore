@@ -1,0 +1,31 @@
+# Build outputs
+/voicevox_core/target/
+/ojt-local/**/target/
+*.old_*
+*.exe
+*.dll
+*.so
+*.so.*
+*.dylib
+
+# Runtime downloads / voice models / generated dictionaries
+/dl/
+/tools/_dic_v2_stage/
+*.vvm
+*.onnx
+*.wav
+
+# Local machine auto-tune profile
+/vv-ttfa.env
+/vv-ttfa-profile.json
+
+# Large upstream test fixtures (>50-177 MB; excluded for GitHub limits)
+/voicevox_core/crates/test_util/data/
+/voicevox_core/model/sample.vvm/
+/ojt-local/open_jtalk-rs/crates/open_jtalk/src/mecab/testdata/
+
+# Python / OS noise
+__pycache__/
+*.pyc
+.DS_Store
+Thumbs.db
