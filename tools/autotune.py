@@ -37,6 +37,9 @@ SERVE_RE = re.compile(
 
 def default_bin_path() -> Path:
     exe = "bot_stream.exe" if os.name == "nt" else "bot_stream"
+    release_root = ROOT / exe
+    if release_root.is_file():
+        return release_root
     return ROOT / "voicevox_core" / "target" / "release" / "examples" / exe
 
 

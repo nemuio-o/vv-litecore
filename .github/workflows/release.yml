@@ -1,0 +1,110 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows-latest
+            target_name: windows-x64
+            archive: zip
+            exe_ext: ".exe"
+          - os: ubuntu-latest
+            target_name: linux-x64
+            archive: tar.gz
+            exe_ext: ""
+          - os: macos-15
+            target_name: macos-arm64
+            archive: tar.gz
+            exe_ext: ""
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install system build tools (Linux)
+        if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y cmake g++ pkg-config
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: "1.96.0"
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Build portable binaries (without target-cpu=native)
+        working-directory: voicevox_core
+        run: cargo build -p voicevox_core --features load-onnxruntime --release --example bot_stream --example dic_v2_tool
+
+      - name: Build Open JTalk dictionary v3
+        shell: bash
+        run: |
+          python tools/build_openjtalk_dic_v2.py
+          mkdir -p dl
+          "./voicevox_core/target/release/examples/dic_v2_tool${{ matrix.exe_ext }}" build tools/_dic_v2_stage dl/open_jtalk_dic_v3
+
+      - name: Package release archive (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $pkg = "vv-ttfa-${{ matrix.target_name }}"
+          New-Item -ItemType Directory -Force -Path "$pkg\dl", "$pkg\tools", "$pkg\scripts" | Out-Null
+          Copy-Item "voicevox_core\target\release\examples\bot_stream.exe" "$pkg\"
+          Copy-Item "dl\open_jtalk_dic_v3" "$pkg\dl\" -Recurse
+          Copy-Item "tools\autotune.py" "$pkg\tools\"
+          Copy-Item "scripts\setup.ps1" "$pkg\scripts\"
+          Copy-Item "README.md", "LICENSE", "THIRD_PARTY_LICENSES.md" "$pkg\"
+          Copy-Item "ojt-local\open_jtalk\src\mecab-naist-jdic\COPYING" "$pkg\COPYING"
+          Compress-Archive -Path $pkg -DestinationPath "$pkg.zip" -Force
+
+      - name: Package release archive (Linux / macOS)
+        if: runner.os != 'Windows'
+        shell: bash
+        run: |
+          pkg="vv-ttfa-${{ matrix.target_name }}"
+          mkdir -p "$pkg/dl" "$pkg/tools" "$pkg/scripts"
+          cp voicevox_core/target/release/examples/bot_stream "$pkg/"
+          chmod +x "$pkg/bot_stream"
+          cp -r dl/open_jtalk_dic_v3 "$pkg/dl/"
+          cp tools/autotune.py "$pkg/tools/"
+          cp scripts/setup.sh "$pkg/scripts/"
+          chmod +x "$pkg/scripts/setup.sh"
+          cp README.md LICENSE THIRD_PARTY_LICENSES.md "$pkg/"
+          cp ojt-local/open_jtalk/src/mecab-naist-jdic/COPYING "$pkg/COPYING"
+          tar -czf "$pkg.tar.gz" "$pkg"
+
+      - name: Upload release archive artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: vv-ttfa-${{ matrix.target_name }}
+          path: vv-ttfa-${{ matrix.target_name }}.${{ matrix.archive }}
+
+  publish:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download all release artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          files: dist/*
+          generate_release_notes: true

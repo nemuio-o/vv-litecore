@@ -1,22 +1,30 @@
 # Third-Party Licenses & Attribution
 
-This repository contains modified source code and dictionary source data derived from the following upstream projects. Please follow each project's license and terms of use.
+This repository contains modified source code and dictionary source data derived from the following upstream projects. All bundled source and dictionary components use permissive licenses (MIT or BSD 3-Clause). Please retain all copyright notices and disclaimers when redistributing source or binaries.
 
-## Upstream Components Included as Source
+## Upstream Components Included
 
-| Component | Path | License | Notes |
+| Component | Path | License | Copyright Holder |
 |---|---|---|---|
-| **VOICEVOX/voicevox_core** (`0.17.1` + `#1397` backport) | `voicevox_core/` | MIT License | Modified for lower CPU RAM/latency, prosody, and streaming |
-| **VOICEVOX/open_jtalk-rs** | `ojt-local/open_jtalk-rs/` | MIT License | Added zero-alloc NJD node iterator & lifetime fix |
-| **Open JTalk** (`1.11` base) | `ojt-local/open_jtalk/` | Modified BSD License (Nagoya Institute of Technology) | O(n) label generation & local build integration |
-| **mecab-naist-jdic** | `ojt-local/open_jtalk/src/mecab-naist-jdic/naist-jdic.csv` | BSD License | Base Japanese morphological dictionary |
-| **UniDic-CSJ** | `ojt-local/open_jtalk/src/mecab-naist-jdic/unidic-csj.csv` | BSD License / UniDic license (see `COPYING`) | Spoken Japanese dictionary entries (deduplicated at build time) |
+| **VOICEVOX/voicevox_core** (`0.17.1` + `#1397` backport) | `voicevox_core/` | MIT License | Copyright (c) 2021 Hiroshiba Kazuyuki |
+| **VOICEVOX/open_jtalk-rs** | `ojt-local/open_jtalk-rs/` | BSD 3-Clause License | Copyright (c) 2022, qwerty2501 |
+| **Open JTalk** (`1.11` base) | `ojt-local/open_jtalk/` | BSD 3-Clause License | Copyright (c) 2008-2016 Nagoya Institute of Technology |
+| **MeCab** (embedded in Open JTalk) | `ojt-local/open_jtalk/src/mecab/` | BSD 3-Clause License | Copyright (c) 2001-2008 Taku Kudo; Copyright (c) 2004-2008 NTT |
+| **mecab-naist-jdic** | `ojt-local/open_jtalk/src/mecab-naist-jdic/naist-jdic.csv` | BSD 3-Clause License | Copyright (c) 2009 Nara Institute of Science and Technology (NAIST) |
+| **UniDic-CSJ** | `ojt-local/open_jtalk/src/mecab-naist-jdic/unidic-csj.csv` | BSD 3-Clause License | Copyright (c) 2011-2017 The UniDic Consortium |
 
-See also the upstream license files located inside `voicevox_core/` and `ojt-local/open_jtalk/src/mecab-naist-jdic/COPYING`.
+Full upstream license texts are preserved in:
+- `voicevox_core/LICENSE`
+- `ojt-local/open_jtalk-rs/LICENCE`
+- `ojt-local/open_jtalk/src/COPYING`
+- `ojt-local/open_jtalk/src/mecab/COPYING`
+- `ojt-local/open_jtalk/src/mecab-naist-jdic/COPYING`
 
-## Not Bundled (Download Separately)
+Prebuilt GitHub Release archives also bundle `LICENSE`, `THIRD_PARTY_LICENSES.md`, and `COPYING` to comply with BSD 3-Clause / MIT binary redistribution terms.
 
-The following runtime binaries and models are intentionally **excluded** from this repository:
+## Not Bundled (Downloaded Separately via Official Downloader)
 
-- **VOICEVOX Voice Models (`.vvm`)**: Subject to each character's and VOICEVOX's terms of use.
-- **VOICEVOX ONNX Runtime (`voicevox_onnxruntime.dll` / `.so` / `.dylib`)**: Download the OS/architecture-matching binary from official [VOICEVOX/voicevox_core Releases](https://github.com/VOICEVOX/voicevox_core/releases).
+The following runtime binaries and voice models are intentionally **excluded** from this repository and its Release archives. When running `scripts/setup.ps1` or `scripts/setup.sh`, they are fetched directly from the official `VOICEVOX/voicevox_core` release:
+
+- **VOICEVOX Voice Models (`.vvm`)**: Subject to each character's and VOICEVOX's terms of use (see the README downloaded with the models).
+- **VOICEVOX ONNX Runtime (`voicevox_onnxruntime.dll` / `.so` / `.dylib`)**: Subject to the VOICEVOX ONNX Runtime terms of use.

@@ -24,7 +24,29 @@ VOICEVOX CORE `0.17.1` ベースの **低遅延・省メモリ・高品質プロ
 
 ---
 
-## 必要環境
+## クイックスタート（GitHub Releases から使う場合・Rust 不要）
+
+GitHub Releases の OS 別アーカイブ（`bot_stream`＋コンパイル済み `open_jtalk_dic_v3`＋ライセンス類同梱）を展開して `setup` を 1 回実行するだけで、**公式 VOICEVOX ONNX Runtime と `0.vvm` の取得 → CPU 自動チューニング（`vv-ttfa.env` 生成）** まで完了します。
+
+### Windows (PowerShell)
+```powershell
+.\scripts\setup.ps1
+# 既定を 48 kHz にしたい場合
+.\scripts\setup.ps1 -SampleRate 48000
+```
+
+### Linux / macOS
+```bash
+./scripts/setup.sh
+# 既定を 48 kHz にしたい場合
+SAMPLE_RATE=48000 ./scripts/setup.sh
+```
+
+> ※ VOICEVOX ONNX Runtime と `.vvm` 音声モデルは各利用規約保護のため本リポジトリの Release には同梱せず、`setup` 実行時に公式 `VOICEVOX/voicevox_core` Downloader（`0.17.1`）経由で自動取得します。Python が入っていない環境でも、`bot_stream` 自身が論理コア数からスレッド数を自動最適化します。
+
+---
+
+## 必要環境（ソースからビルドする場合）
 
 - Rust ツールチェーン（`1.96.0` 以降推奨）
 - Python 3
