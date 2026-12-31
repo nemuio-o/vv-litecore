@@ -25,8 +25,9 @@ use ndarray::{Array, Dimension};
 use ort::{
     environment::Environment,
     ep::{
-        CPUExecutionProvider, CUDAExecutionProvider, DirectMLExecutionProvider,
-        ExecutionProvider as _, cuda::ConvAlgorithmSearch,
+        ArenaExtendStrategy, CPUExecutionProvider, CUDAExecutionProvider,
+        DirectMLExecutionProvider, ExecutionProvider as _, cuda::ConvAlgorithmSearch,
+        directml::PerformancePreference,
     },
     session::{RunOptions, builder::GraphOptimizationLevel},
     value::{PrimitiveTensorElementType, TensorElementType, ValueType},
@@ -267,10 +268,8 @@ impl InferenceRuntime for self::blocking::Onnxruntime {
     fn test_gpu(&self, gpu: GpuSpec) -> anyhow::Result<()> {
         let sess_builder = &mut ort::session::builder::SessionBuilder::new()?;
         match gpu {
-            GpuSpec::Cuda => CUDAExecutionProvider::default()
-                .with_conv_algorithm_search(ConvAlgorithmSearch::Heuristic)
-                .register(sess_builder),
-            GpuSpec::Dml => DirectMLExecutionProvider::default().register(sess_builder),
+            GpuSpec::Cuda => build_cuda_ep().register(sess_builder),
+            GpuSpec::Dml => build_dml_ep().register(sess_builder),
         }
         .map_err(Into::into)
     }
@@ -288,6 +287,7 @@ impl InferenceRuntime for self::blocking::Onnxruntime {
             LazyLock::new(|| ort::info().starts_with("VOICEVOX ORT Build Info: "));
 
         let is_cpu = matches!(options.device, DeviceSpec::Cpu);
+        let is_cuda = matches!(options.device, DeviceSpec::Gpu(GpuSpec::Cuda));
         // 重いモデル（ボコーダ/decode）だけを個別に上書きできるようにする。
         // `VV_TTFA_DECODE_*` が優先で、未設定なら全体設定（`VV_TTFA_*`）または既定にフォールバックする。
         let role_prefix = match options.role {
@@ -305,15 +305,15 @@ impl InferenceRuntime for self::blocking::Onnxruntime {
             }
             std::env::var(global).ok().filter(|v| !v.is_empty())
         };
-        // CPU実行時の既定値: GraphOptimizationLevel::All（ORT_ENABLE_ALL、Level3相当）。
-        // 実験用に VV_TTFA_GRAPH_OPT=0|1|2|3 で上書き可能。
+        // CPU / CUDA 実行時の既定値: GraphOptimizationLevel::All（ORT_ENABLE_ALL、Level3相当）。
+        // DirectML は互換性重視で Level1 既定。実験用に VV_TTFA_GRAPH_OPT=0|1|2|3 で上書き可能。
         let opt_level =
             match env_for("GRAPH_OPT", "VV_TTFA_GRAPH_OPT").as_deref() {
                 Some("0") => GraphOptimizationLevel::Disable,
                 Some("1") => GraphOptimizationLevel::Level1,
                 Some("2") => GraphOptimizationLevel::Level2,
                 Some("3") => GraphOptimizationLevel::All,
-                _ if is_cpu => GraphOptimizationLevel::All,
+                _ if is_cpu || is_cuda => GraphOptimizationLevel::All,
                 _ => GraphOptimizationLevel::Level1,
             };
         let cpu_num_threads = match env_for("THREADS", "VV_TTFA_THREADS")
@@ -359,8 +359,8 @@ impl InferenceRuntime for self::blocking::Onnxruntime {
             Some("0") => false,
             Some("1") => true,
             // P8 で初回スペクトログラムが局所化され入力形状が動的に変わるため、
-            // CPU 実行時は mem_pattern=false の方が WS メモリが小さく低遅延・低ジッター。
-            _ => !is_cpu,
+            // CPU / CUDA / DirectML 共通で mem_pattern=false を既定とし、VRAM/RAM 断片化と再計画を抑制する。
+            _ => false,
         };
         builder = builder
             .with_memory_pattern(use_mem_pattern)
@@ -436,9 +436,7 @@ impl InferenceRuntime for self::blocking::Onnxruntime {
         match options.device {
             DeviceSpec::Cpu => {}
             DeviceSpec::Gpu(GpuSpec::Cuda) => {
-                CUDAExecutionProvider::default()
-                    .with_conv_algorithm_search(ConvAlgorithmSearch::Heuristic)
-                    .register(&mut builder)?;
+                build_cuda_ep().register(&mut builder)?;
             }
             DeviceSpec::Gpu(GpuSpec::Dml) => {
                 builder = builder
@@ -446,7 +444,7 @@ impl InferenceRuntime for self::blocking::Onnxruntime {
                     .map_err(ort::Error::<()>::from)?
                     .with_memory_pattern(false)
                     .map_err(ort::Error::<()>::from)?;
-                DirectMLExecutionProvider::default().register(&mut builder)?;
+                build_dml_ep().register(&mut builder)?;
             }
         };
 
@@ -1073,6 +1071,68 @@ pub(crate) mod nonblocking {
     }
 }
 
+fn parse_gpu_device_id(val: Option<&str>) -> Option<i32> {
+    val.and_then(|s| s.trim().parse::<i32>().ok())
+}
+
+fn parse_arena_extend_strategy(val: Option<&str>) -> ArenaExtendStrategy {
+    match val.map(|s| s.trim().to_ascii_lowercase()).as_deref() {
+        Some("next_pow2") => ArenaExtendStrategy::NextPowerOfTwo,
+        _ => ArenaExtendStrategy::SameAsRequested,
+    }
+}
+
+fn parse_gpu_mem_limit_bytes(val: Option<&str>) -> Option<usize> {
+    val.and_then(|s| s.trim().parse::<usize>().ok())
+        .filter(|&mb| mb > 0)
+        .and_then(|mb| mb.checked_mul(1024 * 1024))
+}
+
+fn parse_conv_algorithm_search(val: Option<&str>) -> ConvAlgorithmSearch {
+    match val.map(|s| s.trim().to_ascii_lowercase()).as_deref() {
+        Some("exhaustive") => ConvAlgorithmSearch::Exhaustive,
+        Some("default") => ConvAlgorithmSearch::Default,
+        _ => ConvAlgorithmSearch::Heuristic,
+    }
+}
+
+fn parse_bool_default_true(val: Option<&str>) -> bool {
+    val.map(|s| s.trim()) != Some("0")
+}
+
+fn build_cuda_ep() -> CUDAExecutionProvider {
+    let device_id = parse_gpu_device_id(std::env::var("VV_GPU_DEVICE_ID").ok().as_deref()).unwrap_or(0);
+    let arena_strategy =
+        parse_arena_extend_strategy(std::env::var("VV_GPU_ARENA_STRATEGY").ok().as_deref());
+    let mem_limit = parse_gpu_mem_limit_bytes(std::env::var("VV_GPU_MEM_LIMIT_MB").ok().as_deref());
+    let conv_search =
+        parse_conv_algorithm_search(std::env::var("VV_CUDA_CONV_SEARCH").ok().as_deref());
+    let tf32 = parse_bool_default_true(std::env::var("VV_GPU_TF32").ok().as_deref());
+    let fuse_conv_bias =
+        parse_bool_default_true(std::env::var("VV_GPU_FUSE_CONV_BIAS").ok().as_deref());
+
+    let mut ep = CUDAExecutionProvider::default()
+        .with_device_id(device_id)
+        .with_arena_extend_strategy(arena_strategy)
+        .with_conv_algorithm_search(conv_search)
+        .with_tf32(tf32)
+        .with_fuse_conv_bias(fuse_conv_bias);
+    if let Some(limit) = mem_limit {
+        ep = ep.with_memory_limit(limit);
+    }
+    ep
+}
+
+fn build_dml_ep() -> DirectMLExecutionProvider {
+    let ep = DirectMLExecutionProvider::default();
+    if let Some(device_id) = parse_gpu_device_id(std::env::var("VV_GPU_DEVICE_ID").ok().as_deref())
+    {
+        ep.with_device_id(device_id)
+    } else {
+        ep.with_performance_preference(PerformancePreference::HighPerformance)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use rstest::rstest;
@@ -1090,6 +1150,52 @@ mod tests {
             super::blocking::Onnxruntime::LIB_RECOMMENDED_VERSION,
             super::nonblocking::Onnxruntime::LIB_RECOMMENDED_VERSION,
         );
+    }
+
+    #[test]
+    fn gpu_env_parsers_match_expected_defaults() {
+        use ort::ep::{ArenaExtendStrategy, cuda::ConvAlgorithmSearch};
+
+        assert_eq!(super::parse_gpu_device_id(None), None);
+        assert_eq!(super::parse_gpu_device_id(Some(" 1 ")), Some(1));
+        assert_eq!(super::parse_gpu_device_id(Some("bad")), None);
+
+        assert!(matches!(
+            super::parse_arena_extend_strategy(None),
+            ArenaExtendStrategy::SameAsRequested
+        ));
+        assert!(matches!(
+            super::parse_arena_extend_strategy(Some("next_pow2")),
+            ArenaExtendStrategy::NextPowerOfTwo
+        ));
+
+        assert_eq!(super::parse_gpu_mem_limit_bytes(None), None);
+        assert_eq!(super::parse_gpu_mem_limit_bytes(Some("0")), None);
+        assert_eq!(
+            super::parse_gpu_mem_limit_bytes(Some("512")),
+            Some(512 * 1024 * 1024)
+        );
+
+        assert!(matches!(
+            super::parse_conv_algorithm_search(None),
+            ConvAlgorithmSearch::Heuristic
+        ));
+        assert!(matches!(
+            super::parse_conv_algorithm_search(Some("exhaustive")),
+            ConvAlgorithmSearch::Exhaustive
+        ));
+        assert!(matches!(
+            super::parse_conv_algorithm_search(Some("DEFAULT")),
+            ConvAlgorithmSearch::Default
+        ));
+
+        assert!(super::parse_bool_default_true(None));
+        assert!(super::parse_bool_default_true(Some("1")));
+        assert!(!super::parse_bool_default_true(Some("0")));
+
+        // Verify EP builders construct cleanly without physical GPU hardware.
+        let _ = super::build_cuda_ep();
+        let _ = super::build_dml_ep();
     }
 
     #[rstest]

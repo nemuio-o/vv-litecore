@@ -17,8 +17,10 @@ use std::{
 use anyhow::Context as _;
 use camino::Utf8PathBuf;
 use clap::Parser;
+use serde::Deserialize;
+use typed_floats::{NonNaNFinite, PositiveFinite};
 use voicevox_core::{
-    AccelerationMode, StyleId,
+    AccelerationMode, AudioQuery, StyleId,
     blocking::{Onnxruntime, OpenJtalk, Synthesizer, VoiceModelFile},
 };
 
@@ -57,9 +59,29 @@ struct Args {
     #[arg(long)]
     dict_dir: Option<Utf8PathBuf>,
 
-    /// VVM モデルファイルパス（未指定時は VV_VVM_PATH または dl/product/voicevox_core/models/vvms/0.vvm）
+    /// VVM モデルファイルパス（複数回指定可; 未指定時は VV_VVM_PATH（カンマ区切り可）または dl/.../0.vvm）
     #[arg(long)]
-    vvm: Option<PathBuf>,
+    vvm: Vec<PathBuf>,
+
+    /// 推論デバイス（auto / cpu / gpu; 未指定時は VV_DEVICE または cpu）
+    #[arg(long)]
+    device: Option<String>,
+
+    /// GPU デバイス ID（未指定時は VV_GPU_DEVICE_ID または 0）
+    #[arg(long)]
+    gpu_device_id: Option<i32>,
+
+    /// GPU バックエンド（auto / cuda / dml; 未指定時は VV_GPU_BACKEND または auto）
+    #[arg(long)]
+    gpu_backend: Option<String>,
+
+    /// 環境最適化プロファイル（auto / low-ram / balanced / max-speed / hybrid / gpu; 未指定時は VV_PROFILE）
+    #[arg(long)]
+    profile: Option<String>,
+
+    /// 利用可能な推論デバイス（CPU / CUDA / DirectML）を JSON 出力して終了
+    #[arg(long, default_value_t = false)]
+    list_devices: bool,
 
     /// 出力サンプリングレート（未指定時は VV_SAMPLE_RATE または 24000; 48000 で高品質 2x FIR アップサンプリング）
     #[arg(long)]
@@ -68,6 +90,54 @@ struct Args {
     /// CPU スレッド数（0 = VV_THREADS または論理コア数から自動最適化）
     #[arg(long, default_value_t = 0)]
     threads: u16,
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct ServeRequest {
+    text: String,
+    #[serde(default)]
+    style_id: Option<u32>,
+    #[serde(default)]
+    speed: Option<f32>,
+    #[serde(default)]
+    pitch: Option<f32>,
+    #[serde(default)]
+    intonation: Option<f32>,
+    #[serde(default)]
+    volume: Option<f32>,
+}
+
+struct ProsodyOverride {
+    speed: Option<f32>,
+    pitch: Option<f32>,
+    intonation: Option<f32>,
+    volume: Option<f32>,
+}
+
+fn apply_prosody(query: &mut AudioQuery, prosody: Option<&ProsodyOverride>) {
+    let Some(p) = prosody else {
+        return;
+    };
+    if let Some(v) = p.speed
+        && let Ok(x) = PositiveFinite::<f32>::try_from(v)
+    {
+        query.speed_scale = x;
+    }
+    if let Some(v) = p.pitch
+        && let Ok(x) = NonNaNFinite::<f32>::try_from(v)
+    {
+        query.pitch_scale = x;
+    }
+    if let Some(v) = p.intonation
+        && let Ok(x) = NonNaNFinite::<f32>::try_from(v)
+    {
+        query.intonation_scale = x;
+    }
+    if let Some(v) = p.volume
+        && let Ok(x) = PositiveFinite::<f32>::try_from(v)
+    {
+        query.volume_scale = x;
+    }
 }
 
 /// 15-tap Blackman-windowed half-band FIR 2x upsampler (24 kHz -> 48 kHz).
@@ -152,6 +222,7 @@ fn synthesize_streaming<F>(
     text: &str,
     style_id: StyleId,
     sample_rate: u32,
+    prosody: Option<&ProsodyOverride>,
     mut on_pcm: F,
 ) -> anyhow::Result<(f64, f64, usize)>
 where
@@ -192,10 +263,11 @@ where
         // 1 文目の波形合成・配信と並行して 2 文目のクエリを先読みする。
         let (p0, p1) = (parts[0], parts[1]);
         let mut q0 = synth.create_audio_query(p0, style_id)?;
+        apply_prosody(&mut q0, prosody);
         if p0.chars().count() >= 20
             || q0.accent_phrases.iter().any(|ap| ap.pause_mora.is_some())
         {
-            if let Ok(post) = typed_floats::PositiveFinite::<f32>::try_from(0.35) {
+            if let Ok(post) = PositiveFinite::<f32>::try_from(0.35) {
                 q0.post_phoneme_length = post;
             }
         }
@@ -221,7 +293,8 @@ where
             q1_res = Some(h1.join().expect("prefetch thread panicked"));
         });
         res0?;
-        let q1 = q1_res.unwrap()?;
+        let mut q1 = q1_res.unwrap()?;
+        apply_prosody(&mut q1, prosody);
         let stream = synth.unit_streaming_synthesis(&q1, style_id).perform()?;
         let mut is_first_of_part = true;
         for chunk in stream {
@@ -241,11 +314,12 @@ where
             }
             // P9（既定 mild: 無句読点長文の自然な間・イントネーション・音量補正）が自動適用される
             let mut query = synth.create_audio_query(part, style_id)?;
+            apply_prosody(&mut query, prosody);
             if part_idx + 1 < part_count
                 && (part.chars().count() >= 20
                     || query.accent_phrases.iter().any(|ap| ap.pause_mora.is_some()))
             {
-                if let Ok(post) = typed_floats::PositiveFinite::<f32>::try_from(0.35) {
+                if let Ok(post) = PositiveFinite::<f32>::try_from(0.35) {
                     query.post_phoneme_length = post;
                 }
             }
@@ -334,21 +408,29 @@ fn resolve_ort_path(cli: Option<PathBuf>) -> PathBuf {
     PathBuf::from(Onnxruntime::LIB_RECOMMENDED_VERSIONED_FILENAME)
 }
 
-fn resolve_vvm_path(cli: Option<PathBuf>) -> PathBuf {
-    if let Some(p) = cli {
-        return p;
+fn resolve_vvm_paths(cli: Vec<PathBuf>) -> Vec<PathBuf> {
+    if !cli.is_empty() {
+        return cli;
     }
-    if let Ok(v) = std::env::var("VV_VVM_PATH")
-        && !v.trim().is_empty()
-    {
-        return PathBuf::from(v.trim());
+    if let Ok(v) = std::env::var("VV_VVM_PATH") {
+        let paths: Vec<PathBuf> = v
+            .split(',')
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(PathBuf::from)
+            .collect();
+        if !paths.is_empty() {
+            return paths;
+        }
     }
-    PathBuf::from("dl")
-        .join("product")
-        .join("voicevox_core")
-        .join("models")
-        .join("vvms")
-        .join("0.vvm")
+    vec![
+        PathBuf::from("dl")
+            .join("product")
+            .join("voicevox_core")
+            .join("models")
+            .join("vvms")
+            .join("0.vvm"),
+    ]
 }
 
 fn resolve_dict_dir(cli: Option<Utf8PathBuf>) -> Utf8PathBuf {
@@ -421,7 +503,39 @@ fn load_profile_env() {
     }
 }
 
-fn resolve_threads(cli: u16) -> u16 {
+#[cfg(target_os = "linux")]
+fn detect_cgroup_cpu_quota() -> Option<usize> {
+    // cgroup v2: /sys/fs/cgroup/cpu.max -> "<quota> <period>" or "max <period>"
+    if let Ok(content) = std::fs::read_to_string("/sys/fs/cgroup/cpu.max") {
+        let mut parts = content.split_whitespace();
+        if let (Some(q_str), Some(p_str)) = (parts.next(), parts.next())
+            && q_str != "max"
+            && let (Ok(quota), Ok(period)) = (q_str.parse::<u64>(), p_str.parse::<u64>())
+            && quota > 0
+            && period > 0
+        {
+            return Some(((quota + period - 1) / period).max(1) as usize);
+        }
+    }
+    // cgroup v1: cpu.cfs_quota_us / cpu.cfs_period_us
+    if let (Ok(q_raw), Ok(p_raw)) = (
+        std::fs::read_to_string("/sys/fs/cgroup/cpu/cpu.cfs_quota_us"),
+        std::fs::read_to_string("/sys/fs/cgroup/cpu/cpu.cfs_period_us"),
+    ) && let (Ok(quota), Ok(period)) = (q_raw.trim().parse::<i64>(), p_raw.trim().parse::<i64>())
+        && quota > 0
+        && period > 0
+    {
+        return Some((((quota as u64) + (period as u64) - 1) / (period as u64)).max(1) as usize);
+    }
+    None
+}
+
+#[cfg(not(target_os = "linux"))]
+fn detect_cgroup_cpu_quota() -> Option<usize> {
+    None
+}
+
+fn resolve_threads(cli: u16, max_auto_threads: usize) -> u16 {
     if cli > 0 {
         return cli;
     }
@@ -431,9 +545,32 @@ fn resolve_threads(cli: u16) -> u16 {
     {
         return n;
     }
-    std::thread::available_parallelism()
-        .map(|n| (n.get() * 3 / 4).clamp(1, 12) as u16)
-        .unwrap_or(4)
+    let host_cores = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(4);
+    let effective_cores = match detect_cgroup_cpu_quota() {
+        Some(quota) => host_cores.min(quota),
+        None => host_cores,
+    };
+    (effective_cores * 3 / 4).clamp(1, max_auto_threads.max(1)) as u16
+}
+
+fn resolve_acceleration_mode(raw: &str) -> anyhow::Result<AccelerationMode> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "auto" => Ok(AccelerationMode::Auto),
+        "cpu" => Ok(AccelerationMode::Cpu),
+        "gpu" => Ok(AccelerationMode::Gpu),
+        other => anyhow::bail!("--device / VV_DEVICE は auto / cpu / gpu のみ対応しています: {other}"),
+    }
+}
+
+/// SAFETY: Caller must invoke this at the start of main() before spawning threads.
+unsafe fn set_env_if_unset(key: &str, val: &str) {
+    if std::env::var_os(key).is_none() {
+        unsafe {
+            std::env::set_var(key, val);
+        }
+    }
 }
 
 fn resolve_sample_rate(cli: Option<u32>) -> anyhow::Result<u32> {
@@ -455,9 +592,89 @@ fn main() -> anyhow::Result<()> {
     let args = Args::parse();
 
     let ort_path = resolve_ort_path(args.onnxruntime);
+
+    // CLI options explicitly override env vars and vv-ttfa.env.
+    if let Some(id) = args.gpu_device_id {
+        // SAFETY: Called before spawning any threads.
+        unsafe {
+            std::env::set_var("VV_GPU_DEVICE_ID", id.to_string());
+        }
+    }
+    if let Some(ref backend) = args.gpu_backend {
+        // SAFETY: Called before spawning any threads.
+        unsafe {
+            std::env::set_var("VV_GPU_BACKEND", backend.trim());
+        }
+    }
+
+    if args.list_devices {
+        let ort = Onnxruntime::load_once()
+            .filename(&ort_path)
+            .perform()
+            .with_context(|| format!("ONNX Runtime のロード失敗: {:?}", ort_path))?;
+        let d = ort.supported_devices()?;
+        println!(
+            "{{\"cpu\":{},\"cuda\":{},\"dml\":{}}}",
+            d.cpu, d.cuda, d.dml
+        );
+        return Ok(());
+    }
+
+    let profile_name = args
+        .profile
+        .clone()
+        .or_else(|| std::env::var("VV_PROFILE").ok().filter(|v| !v.trim().is_empty()))
+        .unwrap_or_else(|| "auto".to_string())
+        .trim()
+        .to_ascii_lowercase();
+
+    let explicit_device = args.device.is_some()
+        || std::env::var("VV_DEVICE")
+            .ok()
+            .is_some_and(|v| !v.trim().is_empty());
+
+    let mut max_auto_threads = 12usize;
+    let mut profile_default_device = "cpu";
+    // SAFETY: Called before spawning any threads.
+    unsafe {
+        match profile_name.as_str() {
+            "low-ram" => {
+                set_env_if_unset("VV_TTFA_NO_CPU_ARENA", "1");
+                max_auto_threads = 4;
+            }
+            "max-speed" => {
+                set_env_if_unset("VV_TTFA_FORCE_STOP", "0");
+            }
+            "hybrid" => {
+                set_env_if_unset("VV_GPU_GFI", "0");
+                profile_default_device = "auto";
+            }
+            "gpu" => {
+                set_env_if_unset("VV_GPU_GFI", "1");
+                profile_default_device = "auto";
+            }
+            "balanced" | "auto" => {}
+            other => {
+                anyhow::bail!(
+                    "--profile / VV_PROFILE は auto / low-ram / balanced / max-speed / hybrid / gpu のみ対応しています: {other}"
+                );
+            }
+        }
+    }
+
+    let device_str = if explicit_device {
+        args.device
+            .clone()
+            .or_else(|| std::env::var("VV_DEVICE").ok())
+            .unwrap_or_else(|| "cpu".to_string())
+    } else {
+        profile_default_device.to_string()
+    };
+    let accel_mode = resolve_acceleration_mode(&device_str)?;
+
     let dict_dir = resolve_dict_dir(args.dict_dir);
-    let vvm_path = resolve_vvm_path(args.vvm);
-    let threads = resolve_threads(args.threads);
+    let vvm_paths = resolve_vvm_paths(args.vvm);
+    let threads = resolve_threads(args.threads, max_auto_threads);
 
     let t_load = Instant::now();
     let ort = Onnxruntime::load_once()
@@ -468,19 +685,25 @@ fn main() -> anyhow::Result<()> {
         .with_context(|| format!("Open JTalk 辞書のロード失敗: {:?}", dict_dir))?;
     let synth = Synthesizer::builder(ort)
         .text_analyzer(ojt)
-        .acceleration_mode(AccelerationMode::Cpu)
+        .acceleration_mode(accel_mode)
         .cpu_num_threads(threads)
         .build()?;
-    let model = VoiceModelFile::open(&vvm_path)
-        .with_context(|| format!("VVM の読み込み失敗: {:?}", vvm_path))?;
-    synth.load_voice_model(&model).perform()?;
-    drop(model);
-    let style_id = StyleId::new(args.style_id);
+    for vvm_path in &vvm_paths {
+        let model = VoiceModelFile::open(vvm_path)
+            .with_context(|| format!("VVM の読み込み失敗: {:?}", vvm_path))?;
+        synth.load_voice_model(&model).perform()?;
+        drop(model);
+    }
+    let default_style_id = StyleId::new(args.style_id);
+    let mode_label = if synth.is_gpu_mode() { "GPU" } else { "CPU" };
     eprintln!(
-        "[bot_stream] ready in {:.0} ms (style_id={}, threads={}, dict={})",
+        "[bot_stream] ready in {:.0} ms (mode={}, profile={}, style_id={}, threads={}, vvms={}, dict={})",
         t_load.elapsed().as_secs_f64() * 1000.0,
+        mode_label,
+        profile_name,
         args.style_id,
         threads,
+        vvm_paths.len(),
         dict_dir
     );
 
@@ -492,8 +715,9 @@ fn main() -> anyhow::Result<()> {
         match synthesize_streaming(
             &synth,
             "こんにちは、準備完了です。",
-            style_id,
+            default_style_id,
             sample_rate,
+            None,
             |_| Ok(()),
         ) {
             Ok((ttfa, total, _)) => eprintln!(
@@ -510,13 +734,38 @@ fn main() -> anyhow::Result<()> {
         let mut out = stdout.lock();
         for (idx, line) in stdin.lock().lines().enumerate() {
             let line = line?;
-            let text = line.trim();
-            if text.is_empty() {
+            let trimmed = line.trim();
+            if trimmed.is_empty() {
                 continue;
             }
-            let result = synthesize_streaming(&synth, text, style_id, sample_rate, |chunk| {
-                write_pcm_frame(&mut out, chunk)
-            });
+            let (text_owned, style_id, prosody_opt);
+            if trimmed.starts_with('{')
+                && let Ok(req) = serde_json::from_str::<ServeRequest>(trimmed)
+            {
+                if req.text.trim().is_empty() {
+                    continue;
+                }
+                text_owned = req.text;
+                style_id = req.style_id.map(StyleId::new).unwrap_or(default_style_id);
+                prosody_opt = Some(ProsodyOverride {
+                    speed: req.speed,
+                    pitch: req.pitch,
+                    intonation: req.intonation,
+                    volume: req.volume,
+                });
+            } else {
+                text_owned = trimmed.to_string();
+                style_id = default_style_id;
+                prosody_opt = None;
+            }
+            let result = synthesize_streaming(
+                &synth,
+                &text_owned,
+                style_id,
+                sample_rate,
+                prosody_opt.as_ref(),
+                |chunk| write_pcm_frame(&mut out, chunk),
+            );
             out.write_all(&0u32.to_le_bytes())?;
             out.flush()?;
             match result {
@@ -549,7 +798,7 @@ fn main() -> anyhow::Result<()> {
             }
             let mut pcm = Vec::new();
             let (ttfa, total, nbytes) =
-                synthesize_streaming(&synth, text, style_id, sample_rate, |c| {
+                synthesize_streaming(&synth, text, default_style_id, sample_rate, None, |c| {
                     pcm.extend_from_slice(c);
                     Ok(())
                 })?;
@@ -577,7 +826,7 @@ fn main() -> anyhow::Result<()> {
         let stdout = io::stdout();
         let mut handle = stdout.lock();
         let (ttfa, total, nbytes) =
-            synthesize_streaming(&synth, text, style_id, sample_rate, |c| {
+            synthesize_streaming(&synth, text, default_style_id, sample_rate, None, |c| {
                 handle.write_all(c)?;
                 handle.flush()?;
                 Ok(())
@@ -591,7 +840,7 @@ fn main() -> anyhow::Result<()> {
         let out = args.out.unwrap_or_else(|| PathBuf::from("out.wav"));
         let mut pcm = Vec::new();
         let (ttfa, total, nbytes) =
-            synthesize_streaming(&synth, text, style_id, sample_rate, |c| {
+            synthesize_streaming(&synth, text, default_style_id, sample_rate, None, |c| {
                 pcm.extend_from_slice(c);
                 Ok(())
             })?;

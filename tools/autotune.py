@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
 """
-Cross-OS CPU auto-tuner for vv-litecore.
-Calibrates thread counts and ORT settings on the current machine to minimize TTFA
-(targeting <= 40 ms where hardware allows), and saves the winner to vv-ttfa.env.
+Cross-OS CPU / GPU / Hybrid auto-tuner for vv-litecore.
+Probes available execution providers, adapts the thread grid to the host tier
+(low-core containers/SBCs vs desktop/workstations), optionally compares
+CPU vs Hybrid CPU+GPU vs Full GPU, and saves the winner to vv-ttfa.env.
 Zero external dependencies (Python 3 stdlib only).
 """
 import argparse
@@ -43,30 +44,84 @@ def default_bin_path() -> Path:
     return ROOT / "voicevox_core" / "target" / "release" / "examples" / exe
 
 
+def probe_devices(bin_path: Path, ort_path: Path | None) -> dict[str, bool]:
+    cmd = [str(bin_path), "--list-devices"]
+    if ort_path:
+        cmd += ["--onnxruntime", str(ort_path)]
+    try:
+        proc = subprocess.run(
+            cmd,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            cwd=str(ROOT),
+            timeout=30,
+        )
+        if proc.returncode != 0:
+            return {"cpu": True, "cuda": False, "dml": False}
+        data = json.loads(proc.stdout.strip().splitlines()[-1])
+        return {
+            "cpu": bool(data.get("cpu", True)),
+            "cuda": bool(data.get("cuda", False)),
+            "dml": bool(data.get("dml", False)),
+        }
+    except Exception:
+        return {"cpu": True, "cuda": False, "dml": False}
+
+
 def run_candidate(
     bin_path: Path,
     ort_path: Path | None,
     vvm_path: Path | None,
     dict_dir: Path | None,
     style_id: int,
+    device: str,
+    profile: str,
     threads: int,
+    gpu_backend: str | None,
+    gpu_device_id: int | None,
     extra_env: dict[str, str],
     runs: int,
 ) -> dict:
-    cmd = [str(bin_path), "--serve-stdio", "--style-id", str(style_id), "--threads", str(threads)]
+    cmd = [
+        str(bin_path),
+        "--serve-stdio",
+        "--style-id",
+        str(style_id),
+        "--device",
+        device,
+        "--profile",
+        profile,
+        "--threads",
+        str(threads),
+    ]
     if ort_path:
         cmd += ["--onnxruntime", str(ort_path)]
     if vvm_path:
         cmd += ["--vvm", str(vvm_path)]
     if dict_dir:
         cmd += ["--dict-dir", str(dict_dir)]
+    if gpu_backend and gpu_backend != "auto":
+        cmd += ["--gpu-backend", gpu_backend]
+    if gpu_device_id is not None:
+        cmd += ["--gpu-device-id", str(gpu_device_id)]
 
     env = os.environ.copy()
     # Prevent an old vv-ttfa.env from biasing the sweep.
     env["VV_PROFILE_ENV"] = str(ROOT / "__nonexistent_profile__.env")
-    env.pop("VV_THREADS", None)
-    env.pop("VV_TTFA_DECODE_THREADS", None)
-    env.pop("VV_TTFA_FORCE_STOP", None)
+    for k in (
+        "VV_THREADS",
+        "VV_DEVICE",
+        "VV_PROFILE",
+        "VV_GPU_BACKEND",
+        "VV_GPU_DEVICE_ID",
+        "VV_GPU_GFI",
+        "VV_TTFA_DECODE_THREADS",
+        "VV_TTFA_FORCE_STOP",
+        "VV_TTFA_NO_CPU_ARENA",
+    ):
+        env.pop(k, None)
     env.update(extra_env)
 
     t0 = time.perf_counter()
@@ -99,10 +154,10 @@ def run_candidate(
     t_err = threading.Thread(target=stderr_reader, daemon=True)
     t_err.start()
 
-    if not ready_evt.wait(timeout=60.0):
+    if not ready_evt.wait(timeout=90.0):
         proc.kill()
         raise RuntimeError(
-            f"bot_stream failed to become ready (threads={threads}, env={extra_env}):\n"
+            f"bot_stream failed to become ready (device={device}, profile={profile}, threads={threads}, env={extra_env}):\n"
             + "\n".join(stderr_lines[-20:])
         )
     ready_ms = (time.perf_counter() - t0) * 1000.0
@@ -175,6 +230,8 @@ def run_candidate(
         }
 
     return {
+        "device": device,
+        "profile": profile,
         "threads": threads,
         "extra_env": extra_env,
         "ready_ms": round(ready_ms),
@@ -196,9 +253,17 @@ def score_candidate(c: dict, target_ttfa: float) -> tuple:
     return (1, worst_20, total_20 + total_100 * 0.1)
 
 
+def print_result(r: dict) -> None:
+    s = r["summary"]
+    print(
+        f"    -> [{r['device']}/{r['profile']}] len20 TTFA={s['len20']['ttfa_med']:.1f}ms Total={s['len20']['total_med']:.0f}ms | "
+        f"no_punc={s['len20_no_punc']['ttfa_med']:.1f}ms | len100={s['len100']['ttfa_med']:.1f}ms ({s['len100']['total_med']:.0f}ms)"
+    )
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(
-        description="Auto-tune vv-litecore CPU threads & ORT settings for this PC."
+        description="Auto-tune vv-litecore CPU / GPU / Hybrid settings for this machine."
     )
     parser.add_argument("--bin", type=Path, default=default_bin_path())
     parser.add_argument("--ort", type=Path, default=None)
@@ -208,6 +273,14 @@ def main() -> int:
     parser.add_argument("--runs", type=int, default=3)
     parser.add_argument("--target-ttfa-ms", type=float, default=40.0)
     parser.add_argument("--sample-rate", type=int, choices=[24000, 48000], default=24000)
+    parser.add_argument("--device", choices=["auto", "cpu", "gpu"], default="auto")
+    parser.add_argument("--gpu-backend", choices=["auto", "cuda", "dml"], default="auto")
+    parser.add_argument("--gpu-device-id", type=int, default=None)
+    parser.add_argument(
+        "--profile",
+        choices=["auto", "low-ram", "balanced", "max-speed", "hybrid", "gpu"],
+        default="auto",
+    )
     parser.add_argument("--out-env", type=Path, default=ROOT / "vv-ttfa.env")
     parser.add_argument("--out-json", type=Path, default=ROOT / "vv-ttfa-profile.json")
     args = parser.parse_args()
@@ -217,77 +290,187 @@ def main() -> int:
         return 1
 
     cores = os.cpu_count() or 4
-    thread_grid = sorted({max(2, cores // 2), max(2, (cores * 3) // 4), min(16, cores)})
-    print(f"[autotune] Detected {cores} logical CPUs on {platform.system()} ({platform.machine()})")
-    print(f"[autotune] Phase 1 thread grid: {thread_grid} (runs={args.runs}, target<={args.target_ttfa_ms:.0f} ms)")
+    devices = probe_devices(args.bin, args.ort)
+    gpu_available = devices["cuda"] or devices["dml"]
+    if args.gpu_backend == "cuda":
+        gpu_available = devices["cuda"]
+    elif args.gpu_backend == "dml":
+        gpu_available = devices["dml"]
+
+    print(
+        f"[autotune] Detected {cores} logical CPUs on {platform.system()} ({platform.machine()}) | "
+        f"devices={devices} | requested device={args.device} profile={args.profile}"
+    )
+
+    if cores <= 4:
+        thread_grid = sorted({1, max(1, cores // 2), cores})
+    else:
+        thread_grid = sorted({max(2, cores // 2), max(2, (cores * 3) // 4), min(16, cores)})
+
+    if args.profile == "low-ram":
+        thread_grid = sorted({t for t in thread_grid if t <= 4} or {min(4, cores)})
 
     results: list[dict] = []
-    for t in thread_grid:
-        env_cfg = {"VV_TTFA_FORCE_STOP": "1"}
-        print(f"  Testing threads={t}, force_stop=1 ...", flush=True)
-        r = run_candidate(args.bin, args.ort, args.vvm, args.dict_dir, args.style_id, t, env_cfg, args.runs)
-        results.append(r)
-        s = r["summary"]
+    cpu_results: list[dict] = []
+
+    want_cpu = args.device in ("auto", "cpu") or (args.device == "gpu" and not gpu_available)
+    if args.device == "gpu" and not gpu_available:
+        print("[autotune] WARNING: Requested GPU backend not available in loaded ORT; falling back to CPU.")
+
+    if want_cpu:
+        cpu_profile = args.profile if args.profile in ("low-ram", "balanced", "max-speed") else "balanced"
         print(
-            f"    -> len20 TTFA={s['len20']['ttfa_med']:.1f}ms Total={s['len20']['total_med']:.0f}ms | "
-            f"no_punc={s['len20_no_punc']['ttfa_med']:.1f}ms | len100={s['len100']['ttfa_med']:.1f}ms"
+            f"[autotune] Phase 1 CPU thread grid: {thread_grid} "
+            f"(profile={cpu_profile}, runs={args.runs}, target<={args.target_ttfa_ms:.0f} ms)"
         )
+        for t in thread_grid:
+            env_cfg: dict[str, str] = {"VV_TTFA_FORCE_STOP": "0" if cpu_profile == "max-speed" else "1"}
+            if cpu_profile == "low-ram":
+                env_cfg["VV_TTFA_NO_CPU_ARENA"] = "1"
+            print(f"  Testing cpu threads={t}, env={env_cfg} ...", flush=True)
+            r = run_candidate(
+                args.bin,
+                args.ort,
+                args.vvm,
+                args.dict_dir,
+                args.style_id,
+                "cpu",
+                cpu_profile,
+                t,
+                None,
+                None,
+                env_cfg,
+                args.runs,
+            )
+            results.append(r)
+            cpu_results.append(r)
+            print_result(r)
 
-    best = min(results, key=lambda c: score_candidate(c, args.target_ttfa_ms))
-    best_t = best["threads"]
+        best_cpu = min(cpu_results, key=lambda c: score_candidate(c, args.target_ttfa_ms))
+        best_t = best_cpu["threads"]
 
-    # Phase 2 fine-tuning around best thread count
-    phase2: list[dict[str, str]] = [{"VV_TTFA_FORCE_STOP": "0"}]
-    if best_t + 2 <= cores:
-        phase2.append({"VV_TTFA_FORCE_STOP": "1", "VV_TTFA_DECODE_THREADS": str(best_t + 2)})
-    if best_t - 2 >= 2:
-        phase2.append({"VV_TTFA_FORCE_STOP": "1", "VV_TTFA_DECODE_THREADS": str(best_t - 2)})
+        phase2: list[dict[str, str]] = []
+        if cpu_profile != "low-ram":
+            alt_fs = "1" if cpu_profile == "max-speed" else "0"
+            phase2.append({"VV_TTFA_FORCE_STOP": alt_fs})
+        if cores <= 4 and cpu_profile != "low-ram":
+            phase2.append({"VV_TTFA_FORCE_STOP": "1", "VV_TTFA_NO_CPU_ARENA": "1"})
+        if cores > 4 and best_t + 2 <= cores:
+            phase2.append({"VV_TTFA_FORCE_STOP": "1", "VV_TTFA_DECODE_THREADS": str(best_t + 2)})
+        if cores > 4 and best_t - 2 >= 2:
+            phase2.append({"VV_TTFA_FORCE_STOP": "1", "VV_TTFA_DECODE_THREADS": str(best_t - 2)})
 
-    print(f"[autotune] Phase 2 fine-tuning around threads={best_t} ...")
-    for env_cfg in phase2:
-        print(f"  Testing threads={best_t}, env={env_cfg} ...", flush=True)
-        r = run_candidate(args.bin, args.ort, args.vvm, args.dict_dir, args.style_id, best_t, env_cfg, args.runs)
-        results.append(r)
-        s = r["summary"]
-        print(
-            f"    -> len20 TTFA={s['len20']['ttfa_med']:.1f}ms Total={s['len20']['total_med']:.0f}ms | "
-            f"no_punc={s['len20_no_punc']['ttfa_med']:.1f}ms | len100={s['len100']['ttfa_med']:.1f}ms"
+        if phase2:
+            print(f"[autotune] Phase 2 CPU fine-tuning around threads={best_t} ...")
+            for env_cfg in phase2:
+                print(f"  Testing cpu threads={best_t}, env={env_cfg} ...", flush=True)
+                r = run_candidate(
+                    args.bin,
+                    args.ort,
+                    args.vvm,
+                    args.dict_dir,
+                    args.style_id,
+                    "cpu",
+                    cpu_profile,
+                    best_t,
+                    None,
+                    None,
+                    env_cfg,
+                    args.runs,
+                )
+                results.append(r)
+                cpu_results.append(r)
+                print_result(r)
+
+    want_gpu = gpu_available and args.device in ("auto", "gpu")
+    if want_gpu:
+        gpu_threads = (
+            min(cpu_results, key=lambda c: score_candidate(c, args.target_ttfa_ms))["threads"]
+            if cpu_results
+            else max(1, min(12, (cores * 3) // 4))
         )
+        gpu_modes = []
+        if args.profile == "hybrid":
+            gpu_modes = [("hybrid", "0")]
+        elif args.profile == "gpu":
+            gpu_modes = [("gpu", "1")]
+        else:
+            gpu_modes = [("hybrid", "0"), ("gpu", "1")]
+
+        print(f"[autotune] Phase 3 GPU / Hybrid benchmark (threads={gpu_threads}, backend={args.gpu_backend}) ...")
+        for prof_name, gfi_flag in gpu_modes:
+            env_cfg = {"VV_GPU_GFI": gfi_flag, "VV_TTFA_FORCE_STOP": "1"}
+            print(f"  Testing gpu profile={prof_name} (VV_GPU_GFI={gfi_flag}) ...", flush=True)
+            try:
+                r = run_candidate(
+                    args.bin,
+                    args.ort,
+                    args.vvm,
+                    args.dict_dir,
+                    args.style_id,
+                    "gpu",
+                    prof_name,
+                    gpu_threads,
+                    args.gpu_backend,
+                    args.gpu_device_id,
+                    env_cfg,
+                    args.runs,
+                )
+                results.append(r)
+                print_result(r)
+            except Exception as exc:
+                print(f"    -> skipped (GPU init failed): {exc}")
+
+    if not results:
+        print("Error: no benchmark candidates succeeded.", file=sys.stderr)
+        return 1
 
     winner = min(results, key=lambda c: score_candidate(c, args.target_ttfa_ms))
     ws = winner["summary"]
     wt = winner["threads"]
+    wdev = winner["device"]
+    wprof = winner["profile"]
     wenv = winner["extra_env"]
 
     env_lines = [
         f"# Generated by tools/autotune.py on {platform.system()} ({platform.machine()}, {cores} logical CPUs)",
-        f"# len20 TTFA={ws['len20']['ttfa_med']:.1f} ms | Total={ws['len20']['total_med']:.1f} ms | RTF={ws['len20']['rtf_med']:.3f}",
-        f"# len20_no_punc TTFA={ws['len20_no_punc']['ttfa_med']:.1f} ms | len100 TTFA={ws['len100']['ttfa_med']:.1f} ms",
+        f"# device={wdev} profile={wprof} | len20 TTFA={ws['len20']['ttfa_med']:.1f} ms | Total={ws['len20']['total_med']:.1f} ms | RTF={ws['len20']['rtf_med']:.3f}",
+        f"# len20_no_punc TTFA={ws['len20_no_punc']['ttfa_med']:.1f} ms | len100 TTFA={ws['len100']['ttfa_med']:.1f} ms ({ws['len100']['total_med']:.1f} ms)",
+        f"VV_DEVICE={wdev}",
+        f"VV_PROFILE={wprof}",
         f"VV_THREADS={wt}",
         f"VV_TTFA_FORCE_STOP={wenv.get('VV_TTFA_FORCE_STOP', '1')}",
     ]
     if "VV_TTFA_DECODE_THREADS" in wenv:
         env_lines.append(f"VV_TTFA_DECODE_THREADS={wenv['VV_TTFA_DECODE_THREADS']}")
+    if "VV_TTFA_NO_CPU_ARENA" in wenv:
+        env_lines.append(f"VV_TTFA_NO_CPU_ARENA={wenv['VV_TTFA_NO_CPU_ARENA']}")
+    if wdev == "gpu":
+        env_lines.append(f"VV_GPU_BACKEND={args.gpu_backend}")
+        if args.gpu_device_id is not None:
+            env_lines.append(f"VV_GPU_DEVICE_ID={args.gpu_device_id}")
+        env_lines.append(f"VV_GPU_GFI={wenv.get('VV_GPU_GFI', '0')}")
     env_lines.append("VV_TTFA_NON_PLOSIVE_CTX=192")
     env_lines.append(f"VV_SAMPLE_RATE={args.sample_rate}")
     args.out_env.write_text("\n".join(env_lines) + "\n", encoding="utf-8", newline="\n")
 
-    profile = {
+    profile_json = {
         "os": platform.system(),
         "machine": platform.machine(),
         "logical_cpus": cores,
+        "detected_devices": devices,
         "target_ttfa_ms": args.target_ttfa_ms,
         "runs": args.runs,
         "winner": winner,
         "candidates": results,
     }
-    args.out_json.write_text(json.dumps(profile, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+    args.out_json.write_text(json.dumps(profile_json, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
 
     print("\n[autotune] Winner:")
-    print(f"  threads={wt}, env={wenv}")
+    print(f"  device={wdev}, profile={wprof}, threads={wt}, env={wenv}")
     print(
         f"  len20={ws['len20']['ttfa_med']:.1f}ms ({ws['len20']['total_med']:.0f}ms) | "
-        f"no_punc={ws['len20_no_punc']['ttfa_med']:.1f}ms | len100={ws['len100']['ttfa_med']:.1f}ms"
+        f"no_punc={ws['len20_no_punc']['ttfa_med']:.1f}ms | len100={ws['len100']['ttfa_med']:.1f}ms ({ws['len100']['total_med']:.0f}ms)"
     )
     print(f"  Saved: {args.out_env}")
     print(f"  Saved: {args.out_json}")

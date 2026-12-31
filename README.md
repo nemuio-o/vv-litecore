@@ -2,9 +2,9 @@
 
 # vv-litecore
 
-**CPU 環境で圧倒的に軽く・速く・自然に話す VOICEVOX CORE 派生パッケージ**
+**CPU・GPU（CUDA / DirectML）・ハイブリッド対応。軽く・速く・自然に話す VOICEVOX CORE 派生パッケージ**
 
-Lightweight, low-latency, CPU-first unofficial derivative of `VOICEVOX CORE 0.17.1`
+Lightweight, low-latency, CPU / GPU (CUDA / DirectML) & multi-environment unofficial derivative of `VOICEVOX CORE 0.17.1`
 
 <p>
   <a href="https://github.com/nemuio-o/vv-litecore/actions/workflows/ci.yml"><img src="https://img.shields.io/github/actions/workflow/status/nemuio-o/vv-litecore/ci.yml?style=flat-square&label=CI" alt="CI Status"></a>
@@ -27,7 +27,7 @@ Lightweight, low-latency, CPU-first unofficial derivative of `VOICEVOX CORE 0.17
 ---
 
 > [!IMPORTANT]
-> 本リポジトリは **`VOICEVOX/voicevox_core`（`0.17.1`）を CPU 環境向けに軽量化・高速化した非公式の派生版**です。VOICEVOX 公式プロジェクトとは無関係です。
+> 本リポジトリは **`VOICEVOX/voicevox_core`（`0.17.1`）を軽量化・高速化した非公式の派生版**です（CPU / GPU / ハイブリッド・マルチ環境対応）。VOICEVOX 公式プロジェクトとは無関係です。
 
 ## ベンチマーク
 
@@ -57,9 +57,16 @@ Lightweight, low-latency, CPU-first unofficial derivative of `VOICEVOX CORE 0.17
   - `modern_v2.csv`（498 語）＋ 重複削除済み `unidic-csj.csv` の辞書構築スクリプト（`sys.dic` 約 103 MB）
   - Discord / チャット向け正規化（URL・メンション・絵文字・単位・日付・同形異音語・改行・箇条書き）
   - 15-tap Blackman 窓ハーフバンド FIR 2× アップサンプラー（`--sample-rate 48000`）
-- **クロスプラットフォーム & 自動チューニング**
-  - Windows / Linux / macOS（`x86_64` / `ARM64`）対応
-  - 依存ゼロの Python 自動チューナーで実行 PC 専用の `vv-ttfa.env` を生成（Python 不在時も `bot_stream --threads 0` で自動最適化）
+- **GPU 最適化 & ハイブリッド推論（v0.2）**
+  - **CUDA**: TF32 / ConvBias 融合 / `GraphOptimizationLevel::All` / `mem_pattern=false` / `SameAsRequested` VRAM 拡張戦略 / 上限指定（`VV_GPU_MEM_LIMIT_MB`） / デバイス選択（`VV_GPU_DEVICE_ID`）
+  - **DirectML**: 既定で `PerformancePreference::HighPerformance` を選択し、dGPU + iGPU 搭載ノート PC でも外部 GPU を自動利用
+  - **Hybrid 分離配置**: 小さな `pd.bin` / `pi.bin` は常に CPU 1 スレッド固定（PCIe 転送遅延を回避）。`gfi.bin` も既定は CPU（`--profile hybrid` / `VV_GPU_GFI=0`）、重負荷時は `--profile gpu` / `VV_GPU_GFI=1` で GPU へオフロード可能
+- **マルチ環境最適化 & 自動チューニング（v0.2）**
+  - 実行プロファイル（`auto` / `low-ram` / `balanced` / `max-speed` / `hybrid` / `gpu`）
+  - **Linux コンテナ対応**: cgroup v1 / v2 の CPU クォータ（`cpu.max` / `cfs_quota_us`）を自動検出してスレッド数を適正クランプ
+  - 複数 VVM モデル同時ロード（`--vvm 0.vvm --vvm 1.vvm`、または `VV_VVM_PATH` カンマ区切り）
+  - `--serve-stdio` の発話単位 JSON リクエスト対応（話者 ID・速度・音高・抑揚・音量を動的に切替可能、平文行とも後方互換）
+  - Windows / Linux / macOS（`x86_64` / `ARM64`）対応・依存ゼロの自動チューナーで CPU / Hybrid / GPU を実測比較して `vv-ttfa.env` を生成
 
 ## クイックスタート
 
@@ -70,14 +77,23 @@ Lightweight, low-latency, CPU-first unofficial derivative of `VOICEVOX CORE 0.17
 
    **Windows (PowerShell)**
    ```powershell
+   # CPU（既定）
    .\scripts\setup.ps1
+   # GPU（CUDA / DirectML / 自動判定）
+   .\scripts\setup.ps1 -Device cuda
+   .\scripts\setup.ps1 -Device directml
+   .\scripts\setup.ps1 -Device auto -Profile hybrid
    # 既定を 48 kHz にする場合
    .\scripts\setup.ps1 -SampleRate 48000
    ```
 
    **Linux / macOS**
    ```bash
+   # CPU（既定）
    ./scripts/setup.sh
+   # Linux NVIDIA GPU（CUDA / 自動判定）
+   DEVICE=cuda ./scripts/setup.sh
+   DEVICE=auto PROFILE=hybrid ./scripts/setup.sh
    # 既定を 48 kHz にする場合
    SAMPLE_RATE=48000 ./scripts/setup.sh
    ```
@@ -154,16 +170,20 @@ dl/
   --sample-rate 48000
 ```
 
-- **入力 (`stdin`)**: 1 行 = 1 発話（UTF-8）
+- **入力 (`stdin`)**: 1 行 = 1 発話（UTF-8 平文、または JSON）
+  - 平文例: `こんにちは、テストです。`
+  - JSON 例（発話単位の話者・プロソディ制御）: `{"text":"こんにちは！","style_id":3,"speed":1.1,"pitch":0.02,"intonation":1.1,"volume":1.0}`
 - **出力 (`stdout`)**: `[u32le 長さ][PCM バイト列]` のフレーム列を逐次出力し、発話終了時に `0u32le` を送信
+- **複数 VVM の同時ロード**: `--vvm dl/.../0.vvm --vvm dl/.../1.vvm`（環境変数 `VV_VVM_PATH` ではカンマ区切り）
+- **デバイス一覧確認**: `./bot_stream --list-devices`（`{"cpu":true,"cuda":...,"dml":...}` を JSON 出力）
 
-### CPU 自動チューニングの再実行
+### 自動チューニングの再実行（CPU / GPU / ハイブリッド）
 
 ```bash
-python3 tools/autotune.py --ort <ORT_PATH> --vvm <VVM_PATH> --dict-dir dl/open_jtalk_dic_v3
+python3 tools/autotune.py --ort <ORT_PATH> --vvm <VVM_PATH> --dict-dir dl/open_jtalk_dic_v3 --device auto --profile auto
 ```
 
-論理コア数からスレッド構成・`VV_TTFA_DECODE_THREADS`・`VV_TTFA_FORCE_STOP` を自動探索し、起動時に自動読込される `vv-ttfa.env` と全候補の実測表 `vv-ttfa-profile.json` を出力します。CLI 引数やシェル環境変数が指定されている場合は、そちらが優先されます。
+論理コア数と利用可能デバイスを自動検出し、低コア環境（`<= 4` コア）・デスクトップ・GPU 環境それぞれに合わせて最適な構成（CPU / Hybrid / GPU・スレッド数・`VV_TTFA_DECODE_THREADS`・`VV_TTFA_FORCE_STOP`・`VV_TTFA_NO_CPU_ARENA`）を実測探索します。結果は起動時に自動読込される `vv-ttfa.env` と全候補の実測表 `vv-ttfa-profile.json` に保存されます。CLI 引数やシェル環境変数が指定されている場合は、そちらが優先されます。
 
 ## 最適化アーキテクチャ
 
@@ -189,19 +209,30 @@ flowchart LR
 | CLI 引数 | 環境変数 | 既定動作 |
 | :--- | :--- | :--- |
 | `--onnxruntime <PATH>` | `VV_ORT_LIB` | `dl/product/voicevox_core/onnxruntime/lib/` から OS 別ファイル名を自動検出 |
-| `--vvm <PATH>` | `VV_VVM_PATH` | `dl/product/voicevox_core/models/vvms/0.vvm` |
+| `--vvm <PATH>`（複数回可） | `VV_VVM_PATH`（カンマ区切り可） | `dl/product/voicevox_core/models/vvms/0.vvm` |
 | `--dict-dir <PATH>` | `VV_DICT_DIR` | `dl/open_jtalk_dic_v3` → `v2` → `open_jtalk_dic_utf_8-1.11` |
-| `--threads <N>` | `VV_THREADS` | `0`（論理コア数から `(cores * 3 / 4).clamp(1, 12)` で自動決定） |
+| `--device <MODE>` | `VV_DEVICE` | `cpu`（`auto` / `cpu` / `gpu`） |
+| `--gpu-backend <BACKEND>` | `VV_GPU_BACKEND` | `auto`（`auto` / `cuda` / `dml`） |
+| `--gpu-device-id <ID>` | `VV_GPU_DEVICE_ID` | `0`（DirectML 未指定時は `HighPerformance` GPU 自動選択） |
+| `--profile <NAME>` | `VV_PROFILE` | `auto`（`auto` / `low-ram` / `balanced` / `max-speed` / `hybrid` / `gpu`） |
+| `--list-devices` | — | 利用可能な CPU / CUDA / DirectML を JSON 出力して終了 |
+| `--threads <N>` | `VV_THREADS` | `0`（cgroup クォータ考慮の論理コア数から自動決定） |
 | `--sample-rate <HZ>` | `VV_SAMPLE_RATE` | `24000`（`48000` で 15-tap Blackman FIR 2× アップサンプリング） |
 
 </details>
 
 <details>
-<summary><b>チューニング環境変数（上級者向け）</b></summary>
+<summary><b>チューニング・GPU 環境変数（上級者向け）</b></summary>
 
 | 環境変数 | 効果 |
 | :--- | :--- |
-| `VV_TTFA_NO_CPU_ARENA=1` | 全セッションの Arena を OFF にする（メモリ最小化、Total 速度はやや低下） |
+| `VV_GPU_GFI=1` | GPU モード時に `gfi.bin` も GPU へオフロード（既定 `0` = ハイブリッド CPU+GPU） |
+| `VV_GPU_ARENA_STRATEGY` | CUDA VRAM 拡張戦略（既定 `same` / `next_pow2`） |
+| `VV_GPU_MEM_LIMIT_MB` | CUDA VRAM アリーナ上限（MB、未指定で制限なし） |
+| `VV_CUDA_CONV_SEARCH` | CUDA 畳み込みアルゴリズム探索（既定 `heuristic` / `exhaustive` / `default`） |
+| `VV_GPU_TF32=0` | CUDA TF32 演算を無効化（既定 `1` 有効） |
+| `VV_GPU_FUSE_CONV_BIAS=0` | CUDA Conv+Bias 融合を無効化（既定 `1` 有効） |
+| `VV_TTFA_NO_CPU_ARENA=1` | 全セッションの CPU Arena を OFF（メモリ最小化、Total 速度はやや低下） |
 | `VV_TTFA_NON_PLOSIVE_CTX=192` | 非破裂音始まりの P8 右文脈フレーム数（破裂音は `24` 固定） |
 | `VV_TTFA_AUTO_COMMA=0` | 長文の疎な読点（`、`）自動挿入を無効化 |
 | `VV_TTFA_P9_PRESET=balanced` | 自動ポーズ挿入を含む `balanced` プリセットを有効化 |

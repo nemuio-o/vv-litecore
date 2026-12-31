@@ -269,10 +269,20 @@ impl<T, A: AsyncExt> Inner<T, A> {
         #[cfg(windows)]
         list_windows_video_cards();
 
+        let gpu_candidates = match std::env::var("VV_GPU_BACKEND")
+            .ok()
+            .map(|s| s.trim().to_ascii_lowercase())
+            .as_deref()
+        {
+            Some("cuda") => vec![GpuSpec::Cuda],
+            Some("dml") | Some("directml") => vec![GpuSpec::Dml],
+            _ => GpuSpec::defaults(),
+        };
+
         let test_gpus = || {
             info!("GPUをテストします:");
             let availabilities = devices::test_gpus(
-                GpuSpec::defaults(),
+                gpu_candidates.clone(),
                 crate::blocking::Onnxruntime::DISPLAY_NAME,
                 onnxruntime.supported_devices()?,
                 |gpu| onnxruntime.test_gpu(gpu),
@@ -299,16 +309,31 @@ impl<T, A: AsyncExt> Inner<T, A> {
             AccelerationMode::__NonExhaustive => unreachable!(),
         };
 
-        info!("{device_for_heavy}を利用します");
+        let gpu_gfi = matches!(device_for_heavy, DeviceSpec::Gpu(_))
+            && std::env::var("VV_GPU_GFI").ok().as_deref() == Some("1");
 
-        // 軽いモデルはこちらを使う（gfi: フルスレッド維持）
+        info!(
+            "{device_for_heavy}を利用します (gfi={})",
+            if gpu_gfi { device_for_heavy } else { DeviceSpec::Cpu }
+        );
+
+        // 軽いモデルはこちらを使う（CPU 既定）
         let light_session_options =
             InferenceSessionOptions::new(options.cpu_num_threads, DeviceSpec::Cpu);
-        // 継続長（pd.bin, 50KB）モデルは小さく、1 スレッド固定で同期オーバーヘッドとメモリを削減する
+        // gfi モデル: 既定はハイブリッド（CPU 維持）。VV_GPU_GFI=1 指定時のみ GPU へオフロード。
+        let gfi_session_options = InferenceSessionOptions::new(
+            options.cpu_num_threads,
+            if gpu_gfi {
+                device_for_heavy
+            } else {
+                DeviceSpec::Cpu
+            },
+        );
+        // 継続長（pd.bin, 50KB）モデルは小さく、常に CPU 1 スレッド固定で PCIe 転送と同期オーバーヘッドを削減する
         let duration_session_options =
             InferenceSessionOptions::new(options.cpu_num_threads, DeviceSpec::Cpu)
                 .with_role(SessionRole::Duration);
-        // 音高（intonation）モデルは自己回帰ループで小さな演算が多く、少ないスレッド数の方が速い
+        // 音高（intonation）モデルは自己回帰ループで小さな演算が多く、常に CPU 1 スレッドの方が速い
         let intonation_session_options =
             InferenceSessionOptions::new(options.cpu_num_threads, DeviceSpec::Cpu)
                 .with_role(SessionRole::Intonation);
@@ -327,7 +352,7 @@ impl<T, A: AsyncExt> Inner<T, A> {
                 },
                 streaming_talk: enum_map! {
                     StreamingTalkOperation::PredictDuration => duration_session_options,
-                    StreamingTalkOperation::GenerateFullIntermediate => light_session_options,
+                    StreamingTalkOperation::GenerateFullIntermediate => gfi_session_options,
                     StreamingTalkOperation::PredictIntonation => intonation_session_options,
                     StreamingTalkOperation::RenderAudioSegment => heavy_session_options,
                 },

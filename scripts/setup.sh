@@ -6,7 +6,44 @@ PYTHON_BIN="${PYTHON_BIN:-python3}"
 SAMPLE_RATE="${SAMPLE_RATE:-24000}"
 MODELS_PATTERN="${MODELS_PATTERN:-0.vvm}"
 RUNS="${RUNS:-3}"
+DEVICE="${DEVICE:-cpu}"
+PROFILE="${PROFILE:-auto}"
+GPU_DEVICE_ID="${GPU_DEVICE_ID:-}"
 VV_VERSION="0.17.1"
+
+OS="$(uname -s)"
+ARCH="$(uname -m)"
+
+case "$DEVICE" in
+  auto)
+    if [[ "$OS" == "Linux" ]] && command -v nvidia-smi >/dev/null 2>&1; then
+      DL_DEVICE="cuda"
+      echo "[setup] NVIDIA GPU detected via nvidia-smi -> selecting CUDA backend."
+    else
+      DL_DEVICE="cpu"
+    fi
+    ;;
+  cpu|cuda)
+    if [[ "$OS" == "Darwin" && "$DEVICE" == "cuda" ]]; then
+      echo "[setup] CUDA is not supported on macOS; falling back to cpu." >&2
+      DL_DEVICE="cpu"
+    else
+      DL_DEVICE="$DEVICE"
+    fi
+    ;;
+  *)
+    echo "[setup] Invalid DEVICE=$DEVICE (expected: auto, cpu, or cuda)" >&2
+    exit 1
+    ;;
+esac
+
+if [[ "$DL_DEVICE" == "cpu" ]]; then
+  TUNE_DEVICE="cpu"
+  GPU_BACKEND="auto"
+else
+  TUNE_DEVICE="auto"
+  GPU_BACKEND="cuda"
+fi
 
 RELEASE_BIN="$ROOT/bot_stream"
 SOURCE_BIN="$ROOT/voicevox_core/target/release/examples/bot_stream"
@@ -48,8 +85,6 @@ if [[ -z "$VVM_PATH" && -f "$ROOT/dl/product/voicevox_core/models/vvms/$MODELS_P
 fi
 
 if [[ ( -z "$ORT_LIB" || ! -f "$ORT_LIB" || -z "$VVM_PATH" || ! -f "$VVM_PATH" ) && "${SKIP_DOWNLOAD:-0}" != "1" ]]; then
-  OS="$(uname -s)"
-  ARCH="$(uname -m)"
   case "${OS}:${ARCH}" in
     Linux:x86_64)  DL_ASSET="download-linux-x64" ;;
     Linux:aarch64) DL_ASSET="download-linux-arm64" ;;
@@ -62,7 +97,7 @@ if [[ ( -z "$ORT_LIB" || ! -f "$ORT_LIB" || -z "$VVM_PATH" || ! -f "$VVM_PATH" )
   esac
   if [[ -n "$DL_ASSET" ]]; then
     echo ""
-    echo "[setup] Downloading official VOICEVOX ONNX Runtime & VVM ($VV_VERSION / $DL_ASSET)..."
+    echo "[setup] Downloading official VOICEVOX ONNX Runtime & VVM ($VV_VERSION / $DL_ASSET, devices=$DL_DEVICE)..."
     echo "[setup] Note: ORT and VVM files are governed by VOICEVOX's own terms of use."
     DL_DIR="$ROOT/dl/_downloader"
     DL_OUT="$ROOT/dl/product/voicevox_core"
@@ -72,7 +107,7 @@ if [[ ( -z "$ORT_LIB" || ! -f "$ORT_LIB" || -z "$VVM_PATH" || ! -f "$VVM_PATH" )
       curl -sSfL "https://github.com/VOICEVOX/voicevox_core/releases/download/${VV_VERSION}/${DL_ASSET}" -o "$DL_BIN"
       chmod +x "$DL_BIN"
     fi
-    "$DL_BIN" --only onnxruntime --only models --models-pattern "$MODELS_PATTERN" --devices cpu --output "$DL_OUT"
+    "$DL_BIN" --only onnxruntime --only models --models-pattern "$MODELS_PATTERN" --devices "$DL_DEVICE" --output "$DL_OUT"
     ORT_LIB="$(find_ort || true)"
     if [[ -f "$DL_OUT/models/vvms/$MODELS_PATTERN" ]]; then
       VVM_PATH="$DL_OUT/models/vvms/$MODELS_PATTERN"
@@ -86,19 +121,28 @@ if [[ "${SKIP_TUNE:-0}" == "1" ]]; then
 fi
 
 if ! command -v "$PYTHON_BIN" >/dev/null 2>&1; then
-  echo "[setup] $PYTHON_BIN not found; skipping CPU autotune (bot_stream still auto-detects thread count)."
+  echo "[setup] $PYTHON_BIN not found; skipping auto-tune (bot_stream still auto-detects thread count)."
   exit 0
 fi
 
 if [[ -n "$ORT_LIB" && -f "$ORT_LIB" && -n "$VVM_PATH" && -f "$VVM_PATH" ]]; then
-  echo "[setup] Running CPU auto-tuner to generate vv-ttfa.env..."
-  "$PYTHON_BIN" "$ROOT/tools/autotune.py" \
-    --bin "$BIN_PATH" \
-    --ort "$ORT_LIB" \
-    --vvm "$VVM_PATH" \
-    --dict-dir "$DIC_DIR" \
-    --sample-rate "$SAMPLE_RATE" \
+  echo "[setup] Running auto-tuner (device=$TUNE_DEVICE, backend=$GPU_BACKEND, profile=$PROFILE) to generate vv-ttfa.env..."
+  TUNE_ARGS=(
+    "$ROOT/tools/autotune.py"
+    --bin "$BIN_PATH"
+    --ort "$ORT_LIB"
+    --vvm "$VVM_PATH"
+    --dict-dir "$DIC_DIR"
+    --device "$TUNE_DEVICE"
+    --gpu-backend "$GPU_BACKEND"
+    --profile "$PROFILE"
+    --sample-rate "$SAMPLE_RATE"
     --runs "$RUNS"
+  )
+  if [[ -n "$GPU_DEVICE_ID" ]]; then
+    TUNE_ARGS+=(--gpu-device-id "$GPU_DEVICE_ID")
+  fi
+  "$PYTHON_BIN" "${TUNE_ARGS[@]}"
   echo ""
   echo "[setup] Ready! Example:"
   echo "  \"$BIN_PATH\" --text \"こんにちは、テストです。\" --out out.wav"
