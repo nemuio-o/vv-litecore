@@ -9,6 +9,8 @@ RUNS="${RUNS:-3}"
 DEVICE="${DEVICE:-cpu}"
 PROFILE="${PROFILE:-auto}"
 GPU_DEVICE_ID="${GPU_DEVICE_ID:-}"
+FAST_TUNE="${FAST_TUNE:-0}"
+TRY_TRT="${TRY_TRT:-0}"
 VV_VERSION="0.17.1"
 
 OS="$(uname -s)"
@@ -141,6 +143,12 @@ if [[ -n "$ORT_LIB" && -f "$ORT_LIB" && -n "$VVM_PATH" && -f "$VVM_PATH" ]]; the
   )
   if [[ -n "$GPU_DEVICE_ID" ]]; then
     TUNE_ARGS+=(--gpu-device-id "$GPU_DEVICE_ID")
+  fi
+  if [[ "$DL_DEVICE" != "cpu" && "$FAST_TUNE" != "1" ]]; then
+    TUNE_ARGS+=(--gpu-deep)
+  fi
+  if [[ "$TRY_TRT" == "1" ]]; then
+    TUNE_ARGS+=(--try-trt)
   fi
   "$PYTHON_BIN" "${TUNE_ARGS[@]}"
   echo ""

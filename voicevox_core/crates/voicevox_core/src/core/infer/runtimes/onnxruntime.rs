@@ -26,9 +26,10 @@ use ort::{
     environment::Environment,
     ep::{
         ArenaExtendStrategy, CPUExecutionProvider, CUDAExecutionProvider,
-        DirectMLExecutionProvider, ExecutionProvider as _, cuda::ConvAlgorithmSearch,
+        DirectMLExecutionProvider, ExecutionProvider as _, TensorRT, cuda::ConvAlgorithmSearch,
         directml::PerformancePreference,
     },
+    memory::{AllocationDevice, AllocatorType, MemoryInfo, MemoryType},
     session::{RunOptions, builder::GraphOptimizationLevel},
     value::{PrimitiveTensorElementType, TensorElementType, ValueType},
 };
@@ -235,8 +236,14 @@ impl TargetLibOnnxruntimeInfo<'_> {
     }
 }
 
+pub(crate) struct ManagedSession {
+    session: ort::session::Session,
+    use_io_binding: bool,
+    output_names: Vec<String>,
+}
+
 impl InferenceRuntime for self::blocking::Onnxruntime {
-    type Session = async_lock::Mutex<ort::session::Session>; // WASMでは`ort`を利用しないので、ここはasync-lockを用いてよいはず
+    type Session = async_lock::Mutex<ManagedSession>; // WASMでは`ort`を利用しないので、ここはasync-lockを用いてよいはず
     type RunContext = OnnxruntimeRunContext;
 
     const DISPLAY_NAME: &'static str = if cfg!(feature = "load-onnxruntime") {
@@ -438,6 +445,11 @@ impl InferenceRuntime for self::blocking::Onnxruntime {
         match options.device {
             DeviceSpec::Cpu => {}
             DeviceSpec::Gpu(GpuSpec::Cuda) => {
+                if parse_bool_default_false(std::env::var("VV_GPU_TRT").ok().as_deref()) {
+                    if let Err(err) = build_trt_ep().register(&mut builder) {
+                        warn!("TensorRT EP registration failed, falling back to CUDA EP: {err}");
+                    }
+                }
                 build_cuda_ep().register(&mut builder)?;
             }
             DeviceSpec::Gpu(GpuSpec::Dml) => {
@@ -589,13 +601,25 @@ impl InferenceRuntime for self::blocking::Onnxruntime {
             })
             .collect::<anyhow::Result<_>>()?;
 
-        Ok((sess.into(), input_param_infos, output_param_infos))
+        let output_names: Vec<String> = sess
+            .outputs()
+            .iter()
+            .map(|info| info.name().to_owned())
+            .collect();
+        let use_io_binding = !is_cpu
+            && parse_bool_default_false(env_for("IO_BINDING", "VV_GPU_IO_BINDING").as_deref());
+        let managed = ManagedSession {
+            session: sess,
+            use_io_binding,
+            output_names,
+        };
+        Ok((managed.into(), input_param_infos, output_param_infos))
     }
 
     fn run_blocking(
         OnnxruntimeRunContext { sess, inputs }: Self::RunContext,
     ) -> anyhow::Result<Vec<OutputTensor>> {
-        extract_outputs(&sess.lock_blocking().run(inputs)?)
+        run_managed_blocking(&mut sess.lock_blocking(), inputs)
     }
 
     async fn run_async(
@@ -607,17 +631,45 @@ impl InferenceRuntime for self::blocking::Onnxruntime {
                 &sess
                     .lock()
                     .await
+                    .session
                     .run_async(inputs, &RunOptions::new()?)?
                     .await?,
             )
         } else {
-            ::blocking::unblock(move || extract_outputs(&sess.lock_blocking().run(inputs)?)).await
+            ::blocking::unblock(move || run_managed_blocking(&mut sess.lock_blocking(), inputs))
+                .await
         }
     }
 }
 
+fn run_managed_blocking(
+    ms: &mut ManagedSession,
+    inputs: Vec<(&'static str, ort::session::SessionInputValue<'static>)>,
+) -> anyhow::Result<Vec<OutputTensor>> {
+    if ms.use_io_binding {
+        let mut binding = ms.session.create_binding()?;
+        for (name, val) in &inputs {
+            binding.bind_input(*name, &**val)?;
+        }
+        let cpu_mem = MemoryInfo::new(
+            AllocationDevice::CPU,
+            0,
+            AllocatorType::Device,
+            MemoryType::Default,
+        )?;
+        for out_name in &ms.output_names {
+            binding.bind_output_to_device(out_name, &cpu_mem)?;
+        }
+        let outputs = ms.session.run_binding(&binding)?;
+        binding.synchronize_outputs()?;
+        extract_outputs(&outputs)
+    } else {
+        extract_outputs(&ms.session.run(inputs)?)
+    }
+}
+
 pub(crate) struct OnnxruntimeRunContext {
-    sess: Arc<async_lock::Mutex<ort::session::Session>>,
+    sess: Arc<async_lock::Mutex<ManagedSession>>,
     inputs: Vec<(&'static str, ort::session::SessionInputValue<'static>)>,
 }
 
@@ -636,8 +688,8 @@ impl OnnxruntimeRunContext {
     }
 }
 
-impl From<Arc<async_lock::Mutex<ort::session::Session>>> for OnnxruntimeRunContext {
-    fn from(sess: Arc<async_lock::Mutex<ort::session::Session>>) -> Self {
+impl From<Arc<async_lock::Mutex<ManagedSession>>> for OnnxruntimeRunContext {
+    fn from(sess: Arc<async_lock::Mutex<ManagedSession>>) -> Self {
         Self {
             sess,
             inputs: vec![],
@@ -1102,6 +1154,17 @@ fn parse_bool_default_true(val: Option<&str>) -> bool {
     val.map(|s| s.trim()) != Some("0")
 }
 
+fn parse_bool_default_false(val: Option<&str>) -> bool {
+    val.map(|s| s.trim()) == Some("1")
+}
+
+fn resolve_trt_cache_dir(val: Option<&str>) -> String {
+    val.map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("dl/_trt_cache")
+        .to_string()
+}
+
 fn build_cuda_ep() -> CUDAExecutionProvider {
     let device_id = parse_gpu_device_id(std::env::var("VV_GPU_DEVICE_ID").ok().as_deref()).unwrap_or(0);
     let arena_strategy =
@@ -1118,6 +1181,8 @@ fn build_cuda_ep() -> CUDAExecutionProvider {
         parse_bool_default_true(std::env::var("VV_GPU_CONV1D_NC1D").ok().as_deref());
     let conv_max_ws =
         parse_bool_default_true(std::env::var("VV_GPU_CONV_MAX_WORKSPACE").ok().as_deref());
+    let cuda_graph =
+        parse_bool_default_false(std::env::var("VV_GPU_CUDA_GRAPH").ok().as_deref());
 
     let mut ep = CUDAExecutionProvider::default()
         .with_device_id(device_id)
@@ -1127,11 +1192,31 @@ fn build_cuda_ep() -> CUDAExecutionProvider {
         .with_fuse_conv_bias(fuse_conv_bias)
         .with_prefer_nhwc(prefer_nhwc)
         .with_conv1d_pad_to_nc1d(conv1d_nc1d)
-        .with_conv_max_workspace(conv_max_ws);
+        .with_conv_max_workspace(conv_max_ws)
+        .with_cuda_graph(cuda_graph);
     if let Some(limit) = mem_limit {
         ep = ep.with_memory_limit(limit);
     }
     ep
+}
+
+fn build_trt_ep() -> TensorRT {
+    let device_id = parse_gpu_device_id(std::env::var("VV_GPU_DEVICE_ID").ok().as_deref()).unwrap_or(0);
+    let fp16 = parse_bool_default_true(std::env::var("VV_GPU_FP16").ok().as_deref());
+    let cuda_graph =
+        parse_bool_default_false(std::env::var("VV_GPU_CUDA_GRAPH").ok().as_deref());
+    let cache_dir = resolve_trt_cache_dir(std::env::var("VV_GPU_TRT_CACHE_DIR").ok().as_deref());
+    let _ = std::fs::create_dir_all(&cache_dir);
+
+    TensorRT::default()
+        .with_device_id(device_id)
+        .with_fp16(fp16)
+        .with_layer_norm_fp32_fallback(true)
+        .with_engine_cache(true)
+        .with_engine_cache_path(&cache_dir)
+        .with_timing_cache(true)
+        .with_timing_cache_path(&cache_dir)
+        .with_cuda_graph(cuda_graph)
 }
 
 fn build_dml_ep() -> DirectMLExecutionProvider {
@@ -1204,9 +1289,21 @@ mod tests {
         assert!(super::parse_bool_default_true(Some("1")));
         assert!(!super::parse_bool_default_true(Some("0")));
 
+        assert!(!super::parse_bool_default_false(None));
+        assert!(!super::parse_bool_default_false(Some("0")));
+        assert!(super::parse_bool_default_false(Some("1")));
+
+        assert_eq!(super::resolve_trt_cache_dir(None), "dl/_trt_cache");
+        assert_eq!(super::resolve_trt_cache_dir(Some("  ")), "dl/_trt_cache");
+        assert_eq!(
+            super::resolve_trt_cache_dir(Some(" /tmp/trt ")),
+            "/tmp/trt"
+        );
+
         // Verify EP builders construct cleanly without physical GPU hardware.
         let _ = super::build_cuda_ep();
         let _ = super::build_dml_ep();
+        let _ = super::build_trt_ep();
     }
 
     #[rstest]

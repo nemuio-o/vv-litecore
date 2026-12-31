@@ -2,6 +2,8 @@
     [switch]$Portable,
     [switch]$SkipTune,
     [switch]$SkipDownload,
+    [switch]$FastTune,
+    [switch]$TryTrt,
     [ValidateSet("auto", "cpu", "cuda", "directml")]
     [string]$Device = "cpu",
     [ValidateSet("auto", "low-ram", "balanced", "max-speed", "hybrid", "gpu", "dual")]
@@ -116,6 +118,12 @@ if ((Test-Path $resolvedOrt) -and (Test-Path $resolvedVvm)) {
     )
     if ($null -ne $GpuDeviceId) {
         $tuneArgs += @("--gpu-device-id", "$GpuDeviceId")
+    }
+    if ($DlDevice -ne "cpu" -and -not $FastTune) {
+        $tuneArgs += "--gpu-deep"
+    }
+    if ($TryTrt) {
+        $tuneArgs += "--try-trt"
     }
     & $PythonBin @tuneArgs
     if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }

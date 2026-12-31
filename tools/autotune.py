@@ -1,9 +1,11 @@
 #!/usr/bin/env python3
 """
-Cross-OS CPU / GPU / Hybrid auto-tuner for vv-litecore.
-Probes available execution providers, adapts the thread grid to the host tier
-(low-core containers/SBCs vs desktop/workstations), optionally compares
-CPU vs Hybrid CPU+GPU vs Full GPU, and saves the winner to vv-ttfa.env.
+Cross-OS CPU / GPU / Hybrid / Dual auto-tuner for vv-litecore (v0.2.1).
+Probes available execution providers and GPU hardware metadata, adapts the
+search grid to the host tier, optionally runs Phase 4 per-GPU deep calibration
+(dynamic chunk tradeoff sweep, ORT I/O Binding, CUDA Graph, optional TensorRT
+FP16 with persistent disk cache and audio-length sanity guard), and saves the
+winning profile to vv-ttfa.env.
 Zero external dependencies (Python 3 stdlib only).
 """
 import argparse
@@ -33,6 +35,36 @@ TEST_TEXTS = [
 
 SERVE_RE = re.compile(
     r"serve #(\d+) TTFA=([\d.]+) ms \| total=([\d.]+) ms \| audio=([\d.]+) ms"
+)
+
+CLEAR_ENV_KEYS = (
+    "VV_THREADS",
+    "VV_DEVICE",
+    "VV_PROFILE",
+    "VV_GPU_BACKEND",
+    "VV_GPU_DEVICE_ID",
+    "VV_GPU_GFI",
+    "VV_GPU_SEGMENT_SECS",
+    "VV_GPU_UNIT_MORAS",
+    "VV_GPU_IO_BINDING",
+    "VV_GPU_CUDA_GRAPH",
+    "VV_GPU_TRT",
+    "VV_GPU_FP16",
+    "VV_GPU_TRT_CACHE_DIR",
+    "VV_TTFA_DECODE_THREADS",
+    "VV_TTFA_FORCE_STOP",
+    "VV_TTFA_NO_CPU_ARENA",
+)
+
+PERSIST_GPU_KEYS = (
+    "VV_GPU_GFI",
+    "VV_GPU_SEGMENT_SECS",
+    "VV_GPU_UNIT_MORAS",
+    "VV_GPU_IO_BINDING",
+    "VV_GPU_CUDA_GRAPH",
+    "VV_GPU_TRT",
+    "VV_GPU_FP16",
+    "VV_GPU_TRT_CACHE_DIR",
 )
 
 
@@ -70,6 +102,47 @@ def probe_devices(bin_path: Path, ort_path: Path | None) -> dict[str, bool]:
         return {"cpu": True, "cuda": False, "dml": False}
 
 
+def probe_gpu_info() -> list[dict[str, str]] | None:
+    try:
+        proc = subprocess.run(
+            [
+                "nvidia-smi",
+                "--query-gpu=name,memory.total,compute_cap",
+                "--format=csv,noheader",
+            ],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=10,
+        )
+        if proc.returncode != 0 or not proc.stdout.strip():
+            return None
+        gpus: list[dict[str, str]] = []
+        for line in proc.stdout.strip().splitlines():
+            parts = [p.strip() for p in line.split(",")]
+            if len(parts) >= 3:
+                gpus.append({"name": parts[0], "memory": parts[1], "compute_cap": parts[2]})
+            elif parts:
+                gpus.append({"name": parts[0]})
+        return gpus or None
+    except Exception:
+        return None
+
+
+def is_audio_sane(candidate: dict, baseline: dict) -> bool:
+    for name, _ in TEST_TEXTS:
+        cand_audio = candidate["summary"][name].get("audio_med", 0.0)
+        base_audio = baseline["summary"][name].get("audio_med", 0.0)
+        if cand_audio <= 200.0:
+            return False
+        if base_audio > 0.0:
+            ratio = cand_audio / base_audio
+            if ratio < 0.85 or ratio > 1.15:
+                return False
+    return True
+
+
 def run_candidate(
     bin_path: Path,
     ort_path: Path | None,
@@ -83,6 +156,7 @@ def run_candidate(
     gpu_device_id: int | None,
     extra_env: dict[str, str],
     runs: int,
+    ready_timeout: float = 90.0,
 ) -> dict:
     cmd = [
         str(bin_path),
@@ -110,17 +184,7 @@ def run_candidate(
     env = os.environ.copy()
     # Prevent an old vv-ttfa.env from biasing the sweep.
     env["VV_PROFILE_ENV"] = str(ROOT / "__nonexistent_profile__.env")
-    for k in (
-        "VV_THREADS",
-        "VV_DEVICE",
-        "VV_PROFILE",
-        "VV_GPU_BACKEND",
-        "VV_GPU_DEVICE_ID",
-        "VV_GPU_GFI",
-        "VV_TTFA_DECODE_THREADS",
-        "VV_TTFA_FORCE_STOP",
-        "VV_TTFA_NO_CPU_ARENA",
-    ):
+    for k in CLEAR_ENV_KEYS:
         env.pop(k, None)
     env.update(extra_env)
 
@@ -154,7 +218,7 @@ def run_candidate(
     t_err = threading.Thread(target=stderr_reader, daemon=True)
     t_err.start()
 
-    if not ready_evt.wait(timeout=90.0):
+    if not ready_evt.wait(timeout=ready_timeout):
         proc.kill()
         raise RuntimeError(
             f"bot_stream failed to become ready (device={device}, profile={profile}, threads={threads}, env={extra_env}):\n"
@@ -226,6 +290,7 @@ def run_candidate(
             "ttfa_min": round(min(b["ttfa"]), 2),
             "ttfa_max": round(max(b["ttfa"]), 2),
             "total_med": round(statistics.median(b["total"]), 1),
+            "audio_med": round(statistics.median(b["audio"]), 1),
             "rtf_med": round(statistics.median(b["rtf"]), 3),
         }
 
@@ -233,7 +298,7 @@ def run_candidate(
         "device": device,
         "profile": profile,
         "threads": threads,
-        "extra_env": extra_env,
+        "extra_env": dict(extra_env),
         "ready_ms": round(ready_ms),
         "summary": summary,
     }
@@ -253,17 +318,18 @@ def score_candidate(c: dict, target_ttfa: float) -> tuple:
     return (1, worst_20, total_20 + total_100 * 0.1)
 
 
-def print_result(r: dict) -> None:
+def print_result(r: dict, tag: str = "") -> None:
     s = r["summary"]
+    prefix = f"[{tag}] " if tag else ""
     print(
-        f"    -> [{r['device']}/{r['profile']}] len20 TTFA={s['len20']['ttfa_med']:.1f}ms Total={s['len20']['total_med']:.0f}ms | "
+        f"    -> {prefix}[{r['device']}/{r['profile']}] len20 TTFA={s['len20']['ttfa_med']:.1f}ms Total={s['len20']['total_med']:.0f}ms | "
         f"no_punc={s['len20_no_punc']['ttfa_med']:.1f}ms | len100={s['len100']['ttfa_med']:.1f}ms ({s['len100']['total_med']:.0f}ms)"
     )
 
 
 def main() -> int:
     parser = argparse.ArgumentParser(
-        description="Auto-tune vv-litecore CPU / GPU / Hybrid settings for this machine."
+        description="Auto-tune vv-litecore CPU / GPU / Hybrid / Dual settings for this machine."
     )
     parser.add_argument("--bin", type=Path, default=default_bin_path())
     parser.add_argument("--ort", type=Path, default=None)
@@ -281,6 +347,16 @@ def main() -> int:
         choices=["auto", "low-ram", "balanced", "max-speed", "hybrid", "gpu", "dual"],
         default="auto",
     )
+    parser.add_argument(
+        "--gpu-deep",
+        action="store_true",
+        help="Run Phase 4 per-GPU calibration (chunk sweep, I/O Binding, CUDA Graph) during initial setup.",
+    )
+    parser.add_argument(
+        "--try-trt",
+        action="store_true",
+        help="Also benchmark TensorRT FP16 (with persistent disk cache dl/_trt_cache) in Phase 4.",
+    )
     parser.add_argument("--out-env", type=Path, default=ROOT / "vv-ttfa.env")
     parser.add_argument("--out-json", type=Path, default=ROOT / "vv-ttfa-profile.json")
     args = parser.parse_args()
@@ -291,6 +367,7 @@ def main() -> int:
 
     cores = os.cpu_count() or 4
     devices = probe_devices(args.bin, args.ort)
+    gpu_info = probe_gpu_info()
     gpu_available = devices["cuda"] or devices["dml"]
     if args.gpu_backend == "cuda":
         gpu_available = devices["cuda"]
@@ -299,7 +376,7 @@ def main() -> int:
 
     print(
         f"[autotune] Detected {cores} logical CPUs on {platform.system()} ({platform.machine()}) | "
-        f"devices={devices} | requested device={args.device} profile={args.profile}"
+        f"devices={devices} | gpu_info={gpu_info} | requested device={args.device} profile={args.profile}"
     )
 
     if cores <= 4:
@@ -312,6 +389,7 @@ def main() -> int:
 
     results: list[dict] = []
     cpu_results: list[dict] = []
+    gpu_results: list[dict] = []
 
     want_cpu = args.device in ("auto", "cpu") or (args.device in ("gpu", "dual") and not gpu_available)
     if args.device in ("gpu", "dual") and not gpu_available:
@@ -419,9 +497,154 @@ def main() -> int:
                     args.runs,
                 )
                 results.append(r)
+                gpu_results.append(r)
                 print_result(r)
             except Exception as exc:
                 print(f"    -> skipped ({dev_mode}/{prof_name} init failed): {exc}")
+
+    # Phase 4: Per-GPU real-hardware deep calibration (initial setup only)
+    if (args.gpu_deep or args.try_trt) and gpu_results:
+        base = min(gpu_results, key=lambda c: score_candidate(c, args.target_ttfa_ms))
+        best_gpu = base
+        base_dev = base["device"]
+        base_prof = base["profile"]
+        base_threads = base["threads"]
+        cur_env = dict(base["extra_env"])
+        is_cuda = devices["cuda"] and args.gpu_backend != "dml"
+
+        print(
+            f"[autotune] Phase 4 Per-GPU deep calibration "
+            f"(baseline={base_dev}/{base_prof}, cuda={is_cuda}, try_trt={args.try_trt}) ..."
+        )
+
+        # 4a: Dynamic chunk tradeoff sweep
+        chunk_grid = [("0.6", "24"), ("1.2", "48"), ("2.0", "64")]
+        chunk_best = best_gpu
+        for seg_s, moras in chunk_grid:
+            test_env = dict(cur_env)
+            test_env["VV_GPU_SEGMENT_SECS"] = seg_s
+            test_env["VV_GPU_UNIT_MORAS"] = moras
+            print(f"  [4a chunk] seg={seg_s}s moras={moras} ...", flush=True)
+            try:
+                r = run_candidate(
+                    args.bin,
+                    args.ort,
+                    args.vvm,
+                    args.dict_dir,
+                    args.style_id,
+                    base_dev,
+                    base_prof,
+                    base_threads,
+                    args.gpu_backend,
+                    args.gpu_device_id,
+                    test_env,
+                    args.runs,
+                )
+                if is_audio_sane(r, base):
+                    results.append(r)
+                    print_result(r, f"chunk {seg_s}s/{moras}m")
+                    if score_candidate(r, args.target_ttfa_ms) < score_candidate(chunk_best, args.target_ttfa_ms):
+                        chunk_best = r
+                else:
+                    print("    -> rejected (audio length sanity check failed)")
+            except Exception as exc:
+                print(f"    -> skipped (chunk {seg_s}s/{moras}m failed): {exc}")
+        best_gpu = chunk_best
+        cur_env = dict(best_gpu["extra_env"])
+
+        # 4b: ORT I/O Binding
+        io_env = dict(cur_env)
+        io_env["VV_GPU_IO_BINDING"] = "1"
+        print("  [4b I/O Binding] VV_GPU_IO_BINDING=1 ...", flush=True)
+        try:
+            r = run_candidate(
+                args.bin,
+                args.ort,
+                args.vvm,
+                args.dict_dir,
+                args.style_id,
+                base_dev,
+                base_prof,
+                base_threads,
+                args.gpu_backend,
+                args.gpu_device_id,
+                io_env,
+                args.runs,
+            )
+            if is_audio_sane(r, base):
+                results.append(r)
+                print_result(r, "io_binding")
+                if score_candidate(r, args.target_ttfa_ms) < score_candidate(best_gpu, args.target_ttfa_ms):
+                    best_gpu = r
+                    cur_env = dict(best_gpu["extra_env"])
+            else:
+                print("    -> rejected (audio length sanity check failed)")
+        except Exception as exc:
+            print(f"    -> skipped (I/O Binding failed): {exc}")
+
+        # 4c: CUDA Graph (CUDA only)
+        if is_cuda:
+            cg_env = dict(cur_env)
+            cg_env["VV_GPU_CUDA_GRAPH"] = "1"
+            print("  [4c CUDA Graph] VV_GPU_CUDA_GRAPH=1 ...", flush=True)
+            try:
+                r = run_candidate(
+                    args.bin,
+                    args.ort,
+                    args.vvm,
+                    args.dict_dir,
+                    args.style_id,
+                    base_dev,
+                    base_prof,
+                    base_threads,
+                    args.gpu_backend,
+                    args.gpu_device_id,
+                    cg_env,
+                    args.runs,
+                )
+                if is_audio_sane(r, base):
+                    results.append(r)
+                    print_result(r, "cuda_graph")
+                    if score_candidate(r, args.target_ttfa_ms) < score_candidate(best_gpu, args.target_ttfa_ms):
+                        best_gpu = r
+                        cur_env = dict(best_gpu["extra_env"])
+                else:
+                    print("    -> rejected (audio length sanity check failed)")
+            except Exception as exc:
+                print(f"    -> skipped (CUDA Graph failed): {exc}")
+
+        # 4d: TensorRT + FP16 with persistent disk cache (opt-in --try-trt)
+        if args.try_trt and is_cuda:
+            trt_env = dict(cur_env)
+            trt_env["VV_GPU_TRT"] = "1"
+            trt_env["VV_GPU_FP16"] = "1"
+            trt_env["VV_GPU_TRT_CACHE_DIR"] = "dl/_trt_cache"
+            print("  [4d TensorRT FP16] compiling/loading engine cache (timeout=180s) ...", flush=True)
+            try:
+                r = run_candidate(
+                    args.bin,
+                    args.ort,
+                    args.vvm,
+                    args.dict_dir,
+                    args.style_id,
+                    base_dev,
+                    base_prof,
+                    base_threads,
+                    args.gpu_backend,
+                    args.gpu_device_id,
+                    trt_env,
+                    args.runs,
+                    ready_timeout=180.0,
+                )
+                if is_audio_sane(r, base):
+                    results.append(r)
+                    print_result(r, "trt_fp16")
+                    if score_candidate(r, args.target_ttfa_ms) < score_candidate(best_gpu, args.target_ttfa_ms):
+                        best_gpu = r
+                else:
+                    print("    -> rejected (audio length sanity check failed)")
+            except Exception as exc:
+                print(f"    -> skipped (TensorRT FP16 failed): {exc}")
 
     if not results:
         print("Error: no benchmark candidates succeeded.", file=sys.stderr)
@@ -436,6 +659,10 @@ def main() -> int:
 
     env_lines = [
         f"# Generated by tools/autotune.py on {platform.system()} ({platform.machine()}, {cores} logical CPUs)",
+    ]
+    if gpu_info:
+        env_lines.append(f"# GPU: {gpu_info}")
+    env_lines += [
         f"# device={wdev} profile={wprof} | len20 TTFA={ws['len20']['ttfa_med']:.1f} ms | Total={ws['len20']['total_med']:.1f} ms | RTF={ws['len20']['rtf_med']:.3f}",
         f"# len20_no_punc TTFA={ws['len20_no_punc']['ttfa_med']:.1f} ms | len100 TTFA={ws['len100']['ttfa_med']:.1f} ms ({ws['len100']['total_med']:.1f} ms)",
         f"VV_DEVICE={wdev}",
@@ -451,7 +678,11 @@ def main() -> int:
         env_lines.append(f"VV_GPU_BACKEND={args.gpu_backend}")
         if args.gpu_device_id is not None:
             env_lines.append(f"VV_GPU_DEVICE_ID={args.gpu_device_id}")
-        env_lines.append(f"VV_GPU_GFI={wenv.get('VV_GPU_GFI', '0')}")
+        for k in PERSIST_GPU_KEYS:
+            if k in wenv:
+                env_lines.append(f"{k}={wenv[k]}")
+        if "VV_GPU_GFI" not in wenv:
+            env_lines.append("VV_GPU_GFI=0")
     env_lines.append("VV_TTFA_NON_PLOSIVE_CTX=192")
     env_lines.append(f"VV_SAMPLE_RATE={args.sample_rate}")
     args.out_env.write_text("\n".join(env_lines) + "\n", encoding="utf-8", newline="\n")
@@ -461,8 +692,11 @@ def main() -> int:
         "machine": platform.machine(),
         "logical_cpus": cores,
         "detected_devices": devices,
+        "gpu_info": gpu_info,
         "target_ttfa_ms": args.target_ttfa_ms,
         "runs": args.runs,
+        "gpu_deep": args.gpu_deep,
+        "try_trt": args.try_trt,
         "winner": winner,
         "candidates": results,
     }

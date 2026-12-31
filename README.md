@@ -70,6 +70,10 @@ Lightweight, low-latency, CPU / GPU (CUDA / DirectML) & multi-environment unoffi
 | **Hybrid** | `gpu` / `hybrid` | `pd`・`pi`・`gfi` を CPU、重いボコーダ（`ras`）だけ GPU |
 | **Full GPU** | `gpu` / `gpu` | `gfi` と `ras` を GPU へオフロード（高スループット向け） |
 | **Dual (CPU+GPU)** | `dual` / `dual` | **GPU エンジンと CPU エンジンを同時並列稼働**（長文 2 文同時・バッチ 2 並列・発話単位振り分け） |
+- **初回セットアップ GPU 実機キャリブレーション（v0.2.1）**
+  - `CUDA Graph`・`ORT I/O Binding`・`TensorRT + FP16`（ディスクキャッシュ `dl/_trt_cache` 付き）・動的チャンクサイズ（`0.6s/24m`・`1.2s/48m`・`2.0s/64m`）を**初回セットアップ時に実機 GPU で計測**し、音声長サニティ検証（`±15%`）に合格して実際に速かった設定のみ `vv-ttfa.env` へ保存。2 回目以降の起動は即座に完了します。
+  - 例: `.\scripts\setup.ps1 -Device cuda -TryTrt`（Windows） / `DEVICE=cuda TRY_TRT=1 ./scripts/setup.sh`（Linux）
+  - 簡易チューニングだけにしたい場合は `-FastTune` / `FAST_TUNE=1` を指定してください。
 - **マルチ環境最適化 & 自動チューニング（v0.2）**
   - 実行プロファイル（`auto` / `low-ram` / `balanced` / `max-speed` / `hybrid` / `gpu`）
   - **Linux コンテナ対応**: cgroup v1 / v2 の CPU クォータ（`cpu.max` / `cfs_quota_us`）を自動検出してスレッド数を適正クランプ
@@ -272,6 +276,11 @@ flowchart LR
 | `VV_GPU_CONV_MAX_WORKSPACE=0` | CUDA cuDNN 最大ワークスペース許可を無効化（既定 `1` 有効） |
 | `VV_GPU_SEGMENT_SECS` | GPU モード時の 2 番目以降チャンク長秒（既定 `1.2`） |
 | `VV_GPU_UNIT_MORAS` | GPU モード時の単位モーラ数（既定 `48`） |
+| `VV_GPU_IO_BINDING=1` | ORT I/O Binding を有効化（既定 `0`、Phase 4 で実測判定） |
+| `VV_GPU_CUDA_GRAPH=1` | CUDA Graph を有効化（既定 `0`、Phase 4 で動的長安定性を実測判定） |
+| `VV_GPU_TRT=1` | TensorRT Execution Provider を有効化（失敗時は自動 CUDA フォールバック） |
+| `VV_GPU_FP16=0` | TensorRT 有効時の FP16 を無効化（既定 `1` 有効、LayerNorm は FP32 フォールバック） |
+| `VV_GPU_TRT_CACHE_DIR` | TensorRT エンジン・タイミングキャッシュ保存先（既定 `dl/_trt_cache`） |
 | `VV_TTFA_NO_CPU_ARENA=1` | 全セッションの CPU Arena を OFF（メモリ最小化、Total 速度はやや低下） |
 | `VV_TTFA_NON_PLOSIVE_CTX=192` | 非破裂音始まりの P8 右文脈フレーム数（破裂音は `24` 固定） |
 | `VV_TTFA_AUTO_COMMA=0` | 長文の疎な読点（`、`）自動挿入を無効化 |
