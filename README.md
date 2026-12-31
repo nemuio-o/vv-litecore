@@ -185,6 +185,24 @@ dl/
 - **複数 VVM の同時ロード**: `--vvm dl/.../0.vvm --vvm dl/.../1.vvm`（環境変数 `VV_VVM_PATH` ではカンマ区切り）
 - **デバイス一覧確認**: `./bot_stream --list-devices`（`{"cpu":true,"cuda":...,"dml":...}` を JSON 出力）
 
+### 複数発話の同時並列ストリーミング（`--serve-mux`）
+
+※ 既存の直列 `--serve-stdio` はプロトコル・挙動とも変更していません。複数の読み上げを同時にさばきたい場合は `--serve-mux` を使ってください。
+
+```bash
+# GPU + CPU 並列（Dual）
+./bot_stream --serve-mux --device dual --workers 2 --sample-rate 48000
+
+# CPU のみ並列（スレッド数をワーカー間で自動分割してコア競合を回避）
+./bot_stream --serve-mux --workers 2
+```
+
+- **入力 (`stdin`)**: 1 行 = 1 リクエスト（JSON または平文）
+  - JSON 例: `{"id":1,"text":"こんにちは！","style_id":3,"device":"auto"}`（`device` は `cpu` / `gpu` / `auto`）
+- **出力 (`stdout`)**: `[u32le id][u32le 長さ][PCM バイト列]` のフレーム列を逐次返却し、各発話の終了時に `[u32le id][0u32le]` を送信
+- **スケジューリング**: 既定で **短文優先（SJF）** のため、長文の後ろに短い返答が詰まりません（FIFO にしたい場合は `--no-sjf`）。ワーカー間で Open JTalk 辞書は `Arc` 共有され、起動時に全ワーカーを並列ウォームアップします。
+- バッチ生成（`--stdin-dir`）でも `--workers 2` 以上を指定すると複数 WAV を並列生成します。
+
 ### 自動チューニングの再実行（CPU / GPU / ハイブリッド）
 
 ```bash
@@ -223,6 +241,9 @@ flowchart LR
 | `--gpu-backend <BACKEND>` | `VV_GPU_BACKEND` | `auto`（`auto` / `cuda` / `dml`） |
 | `--gpu-device-id <ID>` | `VV_GPU_DEVICE_ID` | `0`（DirectML 未指定時は `HighPerformance` GPU 自動選択） |
 | `--profile <NAME>` | `VV_PROFILE` | `auto`（`auto` / `low-ram` / `balanced` / `max-speed` / `hybrid` / `gpu` / `dual`） |
+| `--serve-mux` | — | 複数発話の同時並列ストリーミング（`[id][len][PCM]`、直列 `--serve-stdio` は不変） |
+| `--workers <N>` | `VV_WORKERS` | `0`（直列は `1`、`--serve-mux` / `dual` は自動 `2`、上限 `8`） |
+| `--no-sjf` | — | `--serve-mux` の短文優先（SJF）を無効化して FIFO 順にする |
 | `--list-devices` | — | 利用可能な CPU / CUDA / DirectML を JSON 出力して終了 |
 | `--threads <N>` | `VV_THREADS` | `0`（cgroup クォータ考慮の論理コア数から自動決定） |
 | `--sample-rate <HZ>` | `VV_SAMPLE_RATE` | `24000`（`48000` で 15-tap Blackman FIR 2× アップサンプリング） |

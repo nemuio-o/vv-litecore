@@ -8,10 +8,14 @@
 //!   cargo build -p voicevox_core --features load-onnxruntime --release --example bot_stream
 
 use std::{
+    collections::VecDeque,
     fs::File,
     io::{self, BufRead as _, BufWriter, Write as _},
     path::PathBuf,
-    sync::atomic::{AtomicUsize, Ordering},
+    sync::{
+        Condvar, Mutex,
+        atomic::{AtomicUsize, Ordering},
+    },
     time::Instant,
 };
 
@@ -47,6 +51,18 @@ struct Args {
     /// 常駐ストリーミングモード: stdin 1 行 = 1 発話、stdout へ長さプレフィックス付き PCM
     #[arg(long, default_value_t = false)]
     serve_stdio: bool,
+
+    /// 常駐並列多重ストリーミングモード: 複数発話を同時並列合成し、[id][len][PCM] で返す（直列 --serve-stdio は不変）
+    #[arg(long, default_value_t = false)]
+    serve_mux: bool,
+
+    /// 並列ワーカー数（--serve-mux / --stdin-dir 用; 0 = VV_WORKERS または自動）
+    #[arg(long, default_value_t = 0)]
+    workers: usize,
+
+    /// --serve-mux の短文優先（SJF）スケジューリングを無効化（FIFO 順）
+    #[arg(long, default_value_t = false)]
+    no_sjf: bool,
 
     /// スタイル ID（既定: 3 = ずんだもん ノーマル）
     #[arg(long, default_value_t = 3)]
@@ -95,6 +111,8 @@ struct Args {
 
 #[derive(Debug, Default, Deserialize)]
 struct ServeRequest {
+    #[serde(default)]
+    id: Option<u32>,
     text: String,
     #[serde(default)]
     style_id: Option<u32>,
@@ -108,6 +126,131 @@ struct ServeRequest {
     volume: Option<f32>,
     #[serde(default)]
     device: Option<String>,
+}
+
+struct MuxJob {
+    id: u32,
+    text: String,
+    style_id: StyleId,
+    prosody: Option<ProsodyOverride>,
+    device_affinity: Option<String>,
+}
+
+struct MuxQueue {
+    items: VecDeque<MuxJob>,
+    closed: bool,
+}
+
+fn partition_worker_threads(total_threads: u16, cpu_workers: usize) -> u16 {
+    (total_threads as usize / cpu_workers.max(1)).max(1) as u16
+}
+
+fn resolve_requested_workers(cli: usize, mux: bool, want_dual: bool) -> usize {
+    let raw = if cli > 0 {
+        cli
+    } else if let Ok(v) = std::env::var("VV_WORKERS")
+        && let Ok(n) = v.trim().parse::<usize>()
+        && n > 0
+    {
+        n
+    } else if mux || want_dual {
+        2
+    } else {
+        1
+    };
+    raw.clamp(1, 8)
+}
+
+fn job_eligible_for_worker(
+    job: &MuxJob,
+    is_gpu_worker: bool,
+    has_gpu_worker: bool,
+    has_cpu_worker: bool,
+) -> bool {
+    match job
+        .device_affinity
+        .as_deref()
+        .map(|s| s.trim().to_ascii_lowercase())
+        .as_deref()
+    {
+        Some("gpu") => !has_gpu_worker || is_gpu_worker,
+        Some("cpu") => !has_cpu_worker || !is_gpu_worker,
+        _ => true,
+    }
+}
+
+fn select_next_job(
+    items: &mut VecDeque<MuxJob>,
+    is_gpu_worker: bool,
+    has_gpu_worker: bool,
+    has_cpu_worker: bool,
+    sjf: bool,
+) -> Option<MuxJob> {
+    let mut best_idx: Option<usize> = None;
+    let mut best_len: usize = usize::MAX;
+    for (idx, job) in items.iter().enumerate() {
+        if !job_eligible_for_worker(job, is_gpu_worker, has_gpu_worker, has_cpu_worker) {
+            continue;
+        }
+        if !sjf {
+            return items.remove(idx);
+        }
+        let len = job.text.chars().count();
+        if len < best_len {
+            best_len = len;
+            best_idx = Some(idx);
+        }
+    }
+    best_idx.and_then(|idx| items.remove(idx))
+}
+
+fn parse_serve_line(line: &str, auto_id: u32, default_style_id: StyleId) -> Option<MuxJob> {
+    let trimmed = line.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if trimmed.starts_with('{')
+        && let Ok(req) = serde_json::from_str::<ServeRequest>(trimmed)
+    {
+        if req.text.trim().is_empty() {
+            return None;
+        }
+        return Some(MuxJob {
+            id: req.id.unwrap_or(auto_id),
+            text: req.text,
+            style_id: req.style_id.map(StyleId::new).unwrap_or(default_style_id),
+            prosody: Some(ProsodyOverride {
+                speed: req.speed,
+                pitch: req.pitch,
+                intonation: req.intonation,
+                volume: req.volume,
+            }),
+            device_affinity: req.device,
+        });
+    }
+    Some(MuxJob {
+        id: auto_id,
+        text: trimmed.to_string(),
+        style_id: default_style_id,
+        prosody: None,
+        device_affinity: None,
+    })
+}
+
+fn write_mux_frame(out: &Mutex<io::Stdout>, id: u32, bytes: &[u8]) -> anyhow::Result<()> {
+    let len = u32::try_from(bytes.len())
+        .map_err(|_| anyhow::anyhow!("PCM チャンクが大きすぎます: {}", bytes.len()))?;
+    let stdout = out
+        .lock()
+        .map_err(|_| anyhow::anyhow!("stdout mutex poisoned"))?;
+    let mut handle = stdout.lock();
+    handle.write_all(&id.to_le_bytes())?;
+    handle.write_all(&len.to_le_bytes())?;
+    if !bytes.is_empty() {
+        handle.write_all(bytes)?;
+    }
+    handle.flush()?;
+    Ok(())
 }
 
 struct ProsodyOverride {
@@ -737,6 +880,13 @@ fn main() -> anyhow::Result<()> {
     let dict_dir = resolve_dict_dir(args.dict_dir);
     let vvm_paths = resolve_vvm_paths(args.vvm);
     let threads = resolve_threads(args.threads, max_auto_threads);
+    let requested_workers = resolve_requested_workers(args.workers, args.serve_mux, want_dual);
+    let use_pool = args.serve_mux || (args.stdin_dir.is_some() && requested_workers > 1);
+    let primary_threads = if use_pool && matches!(accel_mode, AccelerationMode::Cpu) {
+        partition_worker_threads(threads, requested_workers)
+    } else {
+        threads
+    };
 
     let t_load = Instant::now();
     let ort = Onnxruntime::load_once()
@@ -748,45 +898,86 @@ fn main() -> anyhow::Result<()> {
     let synth = Synthesizer::builder(ort)
         .text_analyzer(ojt.clone())
         .acceleration_mode(accel_mode)
-        .cpu_num_threads(threads)
+        .cpu_num_threads(primary_threads)
         .build()?;
-    let synth_cpu = if want_dual && synth.is_gpu_mode() {
-        Some(
-            Synthesizer::builder(ort)
-                .text_analyzer(ojt)
-                .acceleration_mode(AccelerationMode::Cpu)
-                .cpu_num_threads(threads)
-                .build()?,
-        )
+    let primary_is_gpu = synth.is_gpu_mode();
+
+    let mut extra_cpu_workers: Vec<(String, Synthesizer<OpenJtalk>)> = Vec::new();
+    let extra_cpu_count = if use_pool {
+        requested_workers.saturating_sub(1)
+    } else if want_dual && primary_is_gpu {
+        1
     } else {
-        if want_dual && !synth.is_gpu_mode() {
-            eprintln!("[bot_stream] dual mode requested but GPU unavailable; running CPU-only.");
-        }
-        drop(ojt);
-        None
+        0
     };
+    if want_dual && !primary_is_gpu && !use_pool {
+        eprintln!("[bot_stream] dual mode requested but GPU unavailable; running CPU-only.");
+    }
+    if extra_cpu_count > 0 {
+        let cpu_worker_total = if primary_is_gpu {
+            extra_cpu_count
+        } else {
+            extra_cpu_count + 1
+        };
+        let cpu_threads = if use_pool {
+            partition_worker_threads(threads, cpu_worker_total)
+        } else {
+            threads
+        };
+        for i in 0..extra_cpu_count {
+            let label = format!("CPU-{}", i + 1);
+            let s = Synthesizer::builder(ort)
+                .text_analyzer(ojt.clone())
+                .acceleration_mode(AccelerationMode::Cpu)
+                .cpu_num_threads(cpu_threads)
+                .build()?;
+            extra_cpu_workers.push((label, s));
+        }
+    }
+    drop(ojt);
+
     for vvm_path in &vvm_paths {
         let model = VoiceModelFile::open(vvm_path)
             .with_context(|| format!("VVM の読み込み失敗: {:?}", vvm_path))?;
         synth.load_voice_model(&model).perform()?;
-        if let Some(cpu_s) = synth_cpu.as_ref() {
-            cpu_s.load_voice_model(&model).perform()?;
+        for (_, w) in &extra_cpu_workers {
+            w.load_voice_model(&model).perform()?;
         }
         drop(model);
     }
+    let synth_cpu = if !use_pool && want_dual && primary_is_gpu {
+        extra_cpu_workers.pop().map(|(_, s)| s)
+    } else {
+        None
+    };
+
     let default_style_id = StyleId::new(args.style_id);
-    let mode_label = if synth_cpu.is_some() {
+    let total_workers = if use_pool {
+        1 + extra_cpu_workers.len()
+    } else {
+        1
+    };
+    let mode_label = if use_pool {
+        if primary_is_gpu && !extra_cpu_workers.is_empty() {
+            "MUX(GPU+CPU)"
+        } else if primary_is_gpu {
+            "MUX(GPU)"
+        } else {
+            "MUX(CPU)"
+        }
+    } else if synth_cpu.is_some() {
         "DUAL(GPU+CPU)"
-    } else if synth.is_gpu_mode() {
+    } else if primary_is_gpu {
         "GPU"
     } else {
         "CPU"
     };
     eprintln!(
-        "[bot_stream] ready in {:.0} ms (mode={}, profile={}, style_id={}, threads={}, vvms={}, dict={})",
+        "[bot_stream] ready in {:.0} ms (mode={}, profile={}, workers={}, style_id={}, threads={}, vvms={}, dict={})",
         t_load.elapsed().as_secs_f64() * 1000.0,
         mode_label,
         profile_name,
+        total_workers,
         args.style_id,
         threads,
         vvm_paths.len(),
@@ -795,6 +986,151 @@ fn main() -> anyhow::Result<()> {
 
     let sample_rate = resolve_sample_rate(args.sample_rate)?;
     let samples_per_ms = sample_rate as f64 / 1000.0;
+
+    if args.serve_mux {
+        let sjf = !args.no_sjf;
+        let primary_label = if primary_is_gpu { "GPU" } else { "CPU-0" };
+        let mut workers: Vec<(&str, bool, &Synthesizer<OpenJtalk>)> =
+            Vec::with_capacity(1 + extra_cpu_workers.len());
+        workers.push((primary_label, primary_is_gpu, &synth));
+        for (label, s) in &extra_cpu_workers {
+            workers.push((label.as_str(), false, s));
+        }
+        let has_gpu_worker = workers.iter().any(|(_, is_gpu, _)| *is_gpu);
+        let has_cpu_worker = workers.iter().any(|(_, is_gpu, _)| !*is_gpu);
+
+        let t_warm = Instant::now();
+        std::thread::scope(|scope| {
+            let handles: Vec<_> = workers
+                .iter()
+                .map(|&(label, _, ws)| {
+                    scope.spawn(move || {
+                        if let Err(err) = synthesize_streaming(
+                            ws,
+                            None,
+                            "こんにちは、準備完了です。",
+                            default_style_id,
+                            sample_rate,
+                            None,
+                            |_| Ok(()),
+                        ) {
+                            eprintln!("[bot_stream] mux warmup [{label}] failed: {err:#}");
+                        }
+                    })
+                })
+                .collect();
+            for h in handles {
+                let _ = h.join();
+            }
+        });
+        eprintln!(
+            "[bot_stream] mux ready ({} workers, sjf={}, warmup={:.0} ms)",
+            workers.len(),
+            sjf,
+            t_warm.elapsed().as_secs_f64() * 1000.0
+        );
+
+        let queue_pair = (
+            Mutex::new(MuxQueue {
+                items: VecDeque::new(),
+                closed: false,
+            }),
+            Condvar::new(),
+        );
+        let out_lock = Mutex::new(io::stdout());
+        let (q_lock, q_cvar) = &queue_pair;
+        let out_ref = &out_lock;
+
+        std::thread::scope(|scope| {
+            let reader_handle = scope.spawn(move || {
+                let stdin = io::stdin();
+                let mut auto_id = 1u32;
+                for line in stdin.lock().lines() {
+                    let Ok(line) = line else {
+                        break;
+                    };
+                    let trimmed = line.trim();
+                    let Some(job) = parse_serve_line(trimmed, auto_id, default_style_id) else {
+                        continue;
+                    };
+                    auto_id = auto_id.wrapping_add(1).max(1);
+                    let mut q = q_lock.lock().expect("mux queue poisoned");
+                    q.items.push_back(job);
+                    q_cvar.notify_one();
+                }
+                let mut q = q_lock.lock().expect("mux queue poisoned");
+                q.closed = true;
+                q_cvar.notify_all();
+            });
+
+            let worker_handles: Vec<_> = workers
+                .into_iter()
+                .map(|(label, is_gpu, ws)| {
+                    scope.spawn(move || {
+                        loop {
+                            let job = {
+                                let mut q = q_lock.lock().expect("mux queue poisoned");
+                                loop {
+                                    if let Some(j) = select_next_job(
+                                        &mut q.items,
+                                        is_gpu,
+                                        has_gpu_worker,
+                                        has_cpu_worker,
+                                        sjf,
+                                    ) {
+                                        break Some(j);
+                                    }
+                                    if q.closed && q.items.is_empty() {
+                                        break None;
+                                    }
+                                    q = q_cvar.wait(q).expect("mux queue poisoned");
+                                }
+                            };
+                            let Some(job) = job else {
+                                break;
+                            };
+                            let result = synthesize_streaming(
+                                ws,
+                                None,
+                                &job.text,
+                                job.style_id,
+                                sample_rate,
+                                job.prosody.as_ref(),
+                                |chunk| write_mux_frame(out_ref, job.id, chunk),
+                            );
+                            if let Err(err) = write_mux_frame(out_ref, job.id, &[]) {
+                                eprintln!(
+                                    "[bot_stream] mux id={} [{label}] eof write error: {err:#}",
+                                    job.id
+                                );
+                            }
+                            match result {
+                                Ok((ttfa, total, nbytes)) => {
+                                    let audio_ms = (nbytes / 2) as f64 / samples_per_ms;
+                                    eprintln!(
+                                        "[bot_stream] mux id={} [{label}] TTFA={:.1} ms | total={:.1} ms | audio={:.0} ms",
+                                        job.id, ttfa, total, audio_ms
+                                    );
+                                }
+                                Err(err) => {
+                                    eprintln!(
+                                        "[bot_stream] mux id={} [{label}] error: {err:#}",
+                                        job.id
+                                    );
+                                }
+                            }
+                        }
+                    })
+                })
+                .collect();
+
+            let _ = reader_handle.join();
+            for h in worker_handles {
+                let _ = h.join();
+            }
+        });
+        return Ok(());
+    }
 
     if args.serve_stdio {
         let t_warm = Instant::now();
@@ -892,7 +1228,7 @@ fn main() -> anyhow::Result<()> {
     if let Some(dir) = args.stdin_dir {
         std::fs::create_dir_all(&dir)?;
         let stdin = io::stdin();
-        if let Some(cpu_s) = synth_cpu.as_ref() {
+        if !extra_cpu_workers.is_empty() || synth_cpu.is_some() {
             let lines: Vec<String> = stdin
                 .lock()
                 .lines()
@@ -902,7 +1238,15 @@ fn main() -> anyhow::Result<()> {
                 .filter(|l| !l.is_empty())
                 .collect();
             let next_idx = AtomicUsize::new(0);
-            let workers = [("GPU", &synth), ("CPU", cpu_s)];
+            let primary_label = if primary_is_gpu { "GPU" } else { "CPU-0" };
+            let mut workers: Vec<(&str, &Synthesizer<OpenJtalk>)> = Vec::new();
+            workers.push((primary_label, &synth));
+            if let Some(cpu_s) = synth_cpu.as_ref() {
+                workers.push(("CPU", cpu_s));
+            }
+            for (label, s) in &extra_cpu_workers {
+                workers.push((label.as_str(), s));
+            }
             let mut results: Vec<anyhow::Result<()>> = Vec::new();
             std::thread::scope(|scope| {
                 let handles: Vec<_> = workers
@@ -1046,4 +1390,81 @@ fn main() -> anyhow::Result<()> {
         );
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn thread_partitioning_avoids_oversubscription() {
+        assert_eq!(partition_worker_threads(12, 1), 12);
+        assert_eq!(partition_worker_threads(12, 2), 6);
+        assert_eq!(partition_worker_threads(12, 4), 3);
+        assert_eq!(partition_worker_threads(2, 8), 1);
+    }
+
+    #[test]
+    fn parse_serve_line_supports_json_and_plain_text() {
+        let default_style = StyleId::new(3);
+        let j = parse_serve_line(
+            r#"{"id":42,"text":"こんにちは","style_id":8,"speed":1.2,"device":"gpu"}"#,
+            1,
+            default_style,
+        )
+        .unwrap();
+        assert_eq!(j.id, 42);
+        assert_eq!(j.text, "こんにちは");
+        assert_eq!(j.style_id, StyleId::new(8));
+        assert_eq!(j.device_affinity.as_deref(), Some("gpu"));
+        assert_eq!(j.prosody.unwrap().speed, Some(1.2));
+
+        let p = parse_serve_line("テストです。", 7, default_style).unwrap();
+        assert_eq!(p.id, 7);
+        assert_eq!(p.text, "テストです。");
+        assert_eq!(p.style_id, default_style);
+        assert!(p.prosody.is_none());
+
+        assert!(parse_serve_line("   ", 1, default_style).is_none());
+        assert!(parse_serve_line(r#"{"text":"  "}"#, 1, default_style).is_none());
+    }
+
+    #[test]
+    fn sjf_and_device_affinity_selection_works() {
+        let style = StyleId::new(3);
+        let make = |id: u32, text: &str, dev: Option<&str>| MuxJob {
+            id,
+            text: text.to_string(),
+            style_id: style,
+            prosody: None,
+            device_affinity: dev.map(str::to_string),
+        };
+
+        let mut q = VecDeque::from([
+            make(1, "これはとても長い読み上げ文章のテストです。", None),
+            make(2, "はい", Some("gpu")),
+            make(3, "了解です", Some("cpu")),
+        ]);
+
+        // CPU worker skips GPU-pinned id=2, picks CPU-pinned id=3 over longer auto id=1 (SJF).
+        let j = select_next_job(&mut q, false, true, true, true).unwrap();
+        assert_eq!(j.id, 3);
+
+        // GPU worker picks GPU-pinned id=2 (SJF).
+        let j = select_next_job(&mut q, true, true, true, true).unwrap();
+        assert_eq!(j.id, 2);
+
+        // Remaining id=1 runs on either.
+        let j = select_next_job(&mut q, false, true, true, false).unwrap();
+        assert_eq!(j.id, 1);
+
+        // When no GPU worker exists, "gpu"-pinned job must still be picked by CPU worker (no deadlock).
+        let mut q_fallback = VecDeque::from([make(9, "fallback", Some("gpu"))]);
+        assert_eq!(
+            select_next_job(&mut q_fallback, false, false, true, true)
+                .unwrap()
+                .id,
+            9
+        );
+    }
 }
