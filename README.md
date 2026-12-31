@@ -1,6 +1,9 @@
-# vv-ttfa-portable
+# vv-litecore
 
-VOICEVOX CORE `0.17.1` ベースの **低遅延・省メモリ・高品質プロソディ対応** CPU 音声合成パッケージ（Windows / Linux / macOS、x86_64 / ARM64 対応の一般化コピー）。
+> [!IMPORTANT]
+> 本リポジトリは **`VOICEVOX/voicevox_core`（`0.17.1`）をベースにした非公式の CPU 最適化フォーク**です。VOICEVOX 公式プロジェクトとは無関係です。
+
+VOICEVOX CORE `0.17.1` ベースの **軽量・省メモリ・低遅延・高品質プロソディ対応** CPU 音声合成パッケージ（Windows / Linux / macOS、x86_64 / ARM64 対応）。
 
 > OS 固有バイナリ（`.dll` / `.so` / `.dylib` / `.vvm` / `target/`）や個人環境パス・固有 CPU 命令セットは含んでいません。Windows / Linux / macOS、x86_64 / ARM64 で独立してビルドできます。
 

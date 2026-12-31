@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-Cross-OS CPU auto-tuner for vv-ttfa-portable.
+Cross-OS CPU auto-tuner for vv-litecore.
 Calibrates thread counts and ORT settings on the current machine to minimize TTFA
 (targeting <= 40 ms where hardware allows), and saves the winner to vv-ttfa.env.
 Zero external dependencies (Python 3 stdlib only).
@@ -198,7 +198,7 @@ def score_candidate(c: dict, target_ttfa: float) -> tuple:
 
 def main() -> int:
     parser = argparse.ArgumentParser(
-        description="Auto-tune vv-ttfa-portable CPU threads & ORT settings for this PC."
+        description="Auto-tune vv-litecore CPU threads & ORT settings for this PC."
     )
     parser.add_argument("--bin", type=Path, default=default_bin_path())
     parser.add_argument("--ort", type=Path, default=None)

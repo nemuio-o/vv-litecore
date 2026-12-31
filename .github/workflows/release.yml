@@ -60,7 +60,7 @@ jobs:
         if: runner.os == 'Windows'
         shell: pwsh
         run: |
-          $pkg = "vv-ttfa-${{ matrix.target_name }}"
+          $pkg = "vv-litecore-${{ matrix.target_name }}"
           New-Item -ItemType Directory -Force -Path "$pkg\dl", "$pkg\tools", "$pkg\scripts" | Out-Null
           Copy-Item "voicevox_core\target\release\examples\bot_stream.exe" "$pkg\"
           Copy-Item "dl\open_jtalk_dic_v3" "$pkg\dl\" -Recurse
@@ -74,7 +74,7 @@ jobs:
         if: runner.os != 'Windows'
         shell: bash
         run: |
-          pkg="vv-ttfa-${{ matrix.target_name }}"
+          pkg="vv-litecore-${{ matrix.target_name }}"
           mkdir -p "$pkg/dl" "$pkg/tools" "$pkg/scripts"
           cp voicevox_core/target/release/examples/bot_stream "$pkg/"
           chmod +x "$pkg/bot_stream"
@@ -89,8 +89,8 @@ jobs:
       - name: Upload release archive artifact
         uses: actions/upload-artifact@v4
         with:
-          name: vv-ttfa-${{ matrix.target_name }}
-          path: vv-ttfa-${{ matrix.target_name }}.${{ matrix.archive }}
+          name: vv-litecore-${{ matrix.target_name }}
+          path: vv-litecore-${{ matrix.target_name }}.${{ matrix.archive }}
 
   publish:
     if: startsWith(github.ref, 'refs/tags/v')
