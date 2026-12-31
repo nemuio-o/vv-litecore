@@ -4,7 +4,7 @@
 
 **CPU 環境で圧倒的に軽く・速く・自然に話す VOICEVOX CORE 派生パッケージ**
 
-Lightweight, low-latency, CPU-first unofficial fork of `VOICEVOX CORE 0.17.1`
+Lightweight, low-latency, CPU-first unofficial derivative of `VOICEVOX CORE 0.17.1`
 
 <p>
   <a href="https://github.com/nemuio-o/vv-litecore/actions/workflows/ci.yml"><img src="https://img.shields.io/github/actions/workflow/status/nemuio-o/vv-litecore/ci.yml?style=flat-square&label=CI" alt="CI Status"></a>
@@ -27,7 +27,7 @@ Lightweight, low-latency, CPU-first unofficial fork of `VOICEVOX CORE 0.17.1`
 ---
 
 > [!IMPORTANT]
-> 本リポジトリは **`VOICEVOX/voicevox_core`（`0.17.1`）をベースにした非公式の CPU 最適化フォーク**です。VOICEVOX 公式プロジェクトとは無関係です。
+> 本リポジトリは **`VOICEVOX/voicevox_core`（`0.17.1`）を CPU 環境向けに軽量化・高速化した非公式の派生版**です。VOICEVOX 公式プロジェクトとは無関係です。
 
 ## ベンチマーク
 
