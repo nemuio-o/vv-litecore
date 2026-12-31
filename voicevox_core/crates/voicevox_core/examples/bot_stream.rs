@@ -8,13 +8,13 @@
 //!   cargo build -p voicevox_core --features load-onnxruntime --release --example bot_stream
 
 use std::{
-    collections::VecDeque,
+    collections::{HashMap, VecDeque},
     fs::File,
     io::{self, BufRead as _, BufWriter, Write as _},
     path::PathBuf,
     sync::{
-        Condvar, Mutex,
-        atomic::{AtomicUsize, Ordering},
+        Arc, Condvar, Mutex,
+        atomic::{AtomicBool, AtomicUsize, Ordering},
     },
     time::Instant,
 };
@@ -59,6 +59,14 @@ struct Args {
     /// 並列ワーカー数（--serve-mux / --stdin-dir 用; 0 = VV_WORKERS または自動）
     #[arg(long, default_value_t = 0)]
     workers: usize,
+
+    /// --serve-mux の GPU ワーカー数（0 = VV_GPU_WORKERS または GPU 利用可能時に 1、上限 4）
+    #[arg(long, default_value_t = 0)]
+    gpu_workers: usize,
+
+    /// --serve-mux のキュー上限件数（バックプレッシャー制御; 未指定時は VV_MAX_QUEUE または 64）
+    #[arg(long, default_value_t = 0)]
+    max_queue: usize,
 
     /// --serve-mux の短文優先（SJF）スケジューリングを無効化（FIFO 順）
     #[arg(long, default_value_t = false)]
@@ -126,7 +134,25 @@ struct ServeRequest {
     volume: Option<f32>,
     #[serde(default)]
     device: Option<String>,
+    #[serde(default)]
+    priority: i32,
 }
+
+#[derive(Debug, Deserialize)]
+struct CancelRequest {
+    cancel: u32,
+}
+
+#[derive(Debug)]
+struct Cancelled;
+
+impl std::fmt::Display for Cancelled {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("cancelled")
+    }
+}
+
+impl std::error::Error for Cancelled {}
 
 struct MuxJob {
     id: u32,
@@ -134,6 +160,7 @@ struct MuxJob {
     style_id: StyleId,
     prosody: Option<ProsodyOverride>,
     device_affinity: Option<String>,
+    priority: i32,
 }
 
 struct MuxQueue {
@@ -159,6 +186,37 @@ fn resolve_requested_workers(cli: usize, mux: bool, want_dual: bool) -> usize {
         1
     };
     raw.clamp(1, 8)
+}
+
+fn resolve_gpu_workers(cli: usize, total_workers: usize, primary_is_gpu: bool) -> usize {
+    if !primary_is_gpu {
+        return 0;
+    }
+    let raw = if cli > 0 {
+        cli
+    } else if let Ok(v) = std::env::var("VV_GPU_WORKERS")
+        && let Ok(n) = v.trim().parse::<usize>()
+        && n > 0
+    {
+        n
+    } else {
+        1
+    };
+    raw.clamp(1, 4).min(total_workers.max(1))
+}
+
+fn resolve_max_queue(cli: usize) -> usize {
+    let raw = if cli > 0 {
+        cli
+    } else if let Ok(v) = std::env::var("VV_MAX_QUEUE")
+        && let Ok(n) = v.trim().parse::<usize>()
+        && n > 0
+    {
+        n
+    } else {
+        64
+    };
+    raw.max(1)
 }
 
 fn job_eligible_for_worker(
@@ -187,21 +245,39 @@ fn select_next_job(
     sjf: bool,
 ) -> Option<MuxJob> {
     let mut best_idx: Option<usize> = None;
+    let mut best_prio: i32 = i32::MIN;
     let mut best_len: usize = usize::MAX;
     for (idx, job) in items.iter().enumerate() {
         if !job_eligible_for_worker(job, is_gpu_worker, has_gpu_worker, has_cpu_worker) {
             continue;
         }
-        if !sjf {
-            return items.remove(idx);
-        }
-        let len = job.text.chars().count();
-        if len < best_len {
-            best_len = len;
+        let len = if sjf { job.text.chars().count() } else { 0 };
+        let better = best_idx.is_none()
+            || job.priority > best_prio
+            || (job.priority == best_prio && sjf && len < best_len);
+        if better {
             best_idx = Some(idx);
+            best_prio = job.priority;
+            best_len = len;
         }
     }
     best_idx.and_then(|idx| items.remove(idx))
+}
+
+fn parse_cancel_line(line: &str) -> Option<u32> {
+    let trimmed = line.trim();
+    if !trimmed.starts_with('{') {
+        return None;
+    }
+    serde_json::from_str::<CancelRequest>(trimmed)
+        .ok()
+        .map(|r| r.cancel)
+}
+
+fn remove_queued_job_by_id(items: &mut VecDeque<MuxJob>, cancel_id: u32) -> usize {
+    let before = items.len();
+    items.retain(|j| j.id != cancel_id);
+    before - items.len()
 }
 
 fn parse_serve_line(line: &str, auto_id: u32, default_style_id: StyleId) -> Option<MuxJob> {
@@ -226,6 +302,7 @@ fn parse_serve_line(line: &str, auto_id: u32, default_style_id: StyleId) -> Opti
                 volume: req.volume,
             }),
             device_affinity: req.device,
+            priority: req.priority,
         });
     }
     Some(MuxJob {
@@ -234,21 +311,28 @@ fn parse_serve_line(line: &str, auto_id: u32, default_style_id: StyleId) -> Opti
         style_id: default_style_id,
         prosody: None,
         device_affinity: None,
+        priority: 0,
     })
 }
 
-fn write_mux_frame(out: &Mutex<io::Stdout>, id: u32, bytes: &[u8]) -> anyhow::Result<()> {
+fn write_mux_frame_buffered(
+    out: &Mutex<io::Stdout>,
+    frame_buf: &mut Vec<u8>,
+    id: u32,
+    bytes: &[u8],
+) -> anyhow::Result<()> {
     let len = u32::try_from(bytes.len())
         .map_err(|_| anyhow::anyhow!("PCM チャンクが大きすぎます: {}", bytes.len()))?;
+    frame_buf.clear();
+    frame_buf.reserve(8 + bytes.len());
+    frame_buf.extend_from_slice(&id.to_le_bytes());
+    frame_buf.extend_from_slice(&len.to_le_bytes());
+    frame_buf.extend_from_slice(bytes);
     let stdout = out
         .lock()
         .map_err(|_| anyhow::anyhow!("stdout mutex poisoned"))?;
     let mut handle = stdout.lock();
-    handle.write_all(&id.to_le_bytes())?;
-    handle.write_all(&len.to_le_bytes())?;
-    if !bytes.is_empty() {
-        handle.write_all(bytes)?;
-    }
+    handle.write_all(frame_buf)?;
     handle.flush()?;
     Ok(())
 }
@@ -372,11 +456,17 @@ fn synthesize_streaming<F>(
     style_id: StyleId,
     sample_rate: u32,
     prosody: Option<&ProsodyOverride>,
+    allow_nested_prefetch: bool,
+    cancel: Option<&AtomicBool>,
     mut on_pcm: F,
 ) -> anyhow::Result<(f64, f64, usize)>
 where
     F: FnMut(&[u8]) -> anyhow::Result<()>,
 {
+    let is_cancelled = || cancel.is_some_and(|c| c.load(Ordering::Relaxed));
+    if is_cancelled() {
+        return Err(Cancelled.into());
+    }
     let t0 = Instant::now();
     let mut first_chunk_ms: Option<f64> = None;
     let mut total_pcm_bytes = 0usize;
@@ -448,6 +538,9 @@ where
                     let stream = synth.unit_streaming_synthesis(&q0, style_id).perform()?;
                     let mut is_first_of_part = true;
                     for chunk in stream {
+                        if is_cancelled() {
+                            return Err(Cancelled.into());
+                        }
                         let bytes = chunk?;
                         let pcm = if is_first_of_part && bytes.len() >= 44 && &bytes[..4] == b"RIFF"
                         {
@@ -463,9 +556,12 @@ where
                 p1_res = Some(h1.join().expect("dual CPU worker panicked"));
             });
             res0?;
+            if is_cancelled() {
+                return Err(Cancelled.into());
+            }
             let p1_pcm = p1_res.unwrap()?;
             emit_pcm(&p1_pcm)?;
-        } else {
+        } else if allow_nested_prefetch {
             let mut res0: anyhow::Result<()> = Ok(());
             let mut q1_res = None;
             std::thread::scope(|scope| {
@@ -474,6 +570,9 @@ where
                     let stream = synth.unit_streaming_synthesis(&q0, style_id).perform()?;
                     let mut is_first_of_part = true;
                     for chunk in stream {
+                        if is_cancelled() {
+                            return Err(Cancelled.into());
+                        }
                         let bytes = chunk?;
                         let pcm = if is_first_of_part && bytes.len() >= 44 && &bytes[..4] == b"RIFF"
                         {
@@ -489,11 +588,54 @@ where
                 q1_res = Some(h1.join().expect("prefetch thread panicked"));
             });
             res0?;
+            if is_cancelled() {
+                return Err(Cancelled.into());
+            }
             let mut q1 = q1_res.unwrap()?;
             apply_prosody(&mut q1, prosody);
             let stream = synth.unit_streaming_synthesis(&q1, style_id).perform()?;
             let mut is_first_of_part = true;
             for chunk in stream {
+                if is_cancelled() {
+                    return Err(Cancelled.into());
+                }
+                let bytes = chunk?;
+                let pcm = if is_first_of_part && bytes.len() >= 44 && &bytes[..4] == b"RIFF" {
+                    &bytes[44..]
+                } else {
+                    &bytes[..]
+                };
+                is_first_of_part = false;
+                emit_pcm(pcm)?;
+            }
+        } else {
+            // マルチワーカー CPU プール内では入れ子先読みスレッドを作らず、コア競合を避ける。
+            let stream = synth.unit_streaming_synthesis(&q0, style_id).perform()?;
+            let mut is_first_of_part = true;
+            for chunk in stream {
+                if is_cancelled() {
+                    return Err(Cancelled.into());
+                }
+                let bytes = chunk?;
+                let pcm = if is_first_of_part && bytes.len() >= 44 && &bytes[..4] == b"RIFF" {
+                    &bytes[44..]
+                } else {
+                    &bytes[..]
+                };
+                is_first_of_part = false;
+                emit_pcm(pcm)?;
+            }
+            if is_cancelled() {
+                return Err(Cancelled.into());
+            }
+            let mut q1 = synth.create_audio_query(p1, style_id)?;
+            apply_prosody(&mut q1, prosody);
+            let stream = synth.unit_streaming_synthesis(&q1, style_id).perform()?;
+            let mut is_first_of_part = true;
+            for chunk in stream {
+                if is_cancelled() {
+                    return Err(Cancelled.into());
+                }
                 let bytes = chunk?;
                 let pcm = if is_first_of_part && bytes.len() >= 44 && &bytes[..4] == b"RIFF" {
                     &bytes[44..]
@@ -508,6 +650,9 @@ where
         for (part_idx, part) in parts.into_iter().enumerate() {
             if part.is_empty() {
                 continue;
+            }
+            if is_cancelled() {
+                return Err(Cancelled.into());
             }
             // P9（既定 mild: 無句読点長文の自然な間・イントネーション・音量補正）が自動適用される
             let mut query = synth.create_audio_query(part, style_id)?;
@@ -524,6 +669,9 @@ where
             let stream = synth.unit_streaming_synthesis(&query, style_id).perform()?;
             let mut is_first_of_part = true;
             for chunk in stream {
+                if is_cancelled() {
+                    return Err(Cancelled.into());
+                }
                 let bytes = chunk?;
                 let pcm = if is_first_of_part && bytes.len() >= 44 && &bytes[..4] == b"RIFF" {
                     &bytes[44..]
@@ -902,9 +1050,18 @@ fn main() -> anyhow::Result<()> {
         .build()?;
     let primary_is_gpu = synth.is_gpu_mode();
 
+    let mut extra_gpu_workers: Vec<(String, Synthesizer<OpenJtalk>)> = Vec::new();
     let mut extra_cpu_workers: Vec<(String, Synthesizer<OpenJtalk>)> = Vec::new();
+    let gpu_worker_total = if use_pool {
+        resolve_gpu_workers(args.gpu_workers, requested_workers, primary_is_gpu)
+    } else if primary_is_gpu {
+        1
+    } else {
+        0
+    };
+    let extra_gpu_count = gpu_worker_total.saturating_sub(1);
     let extra_cpu_count = if use_pool {
-        requested_workers.saturating_sub(1)
+        requested_workers.saturating_sub(gpu_worker_total.max(1))
     } else if want_dual && primary_is_gpu {
         1
     } else {
@@ -912,6 +1069,17 @@ fn main() -> anyhow::Result<()> {
     };
     if want_dual && !primary_is_gpu && !use_pool {
         eprintln!("[bot_stream] dual mode requested but GPU unavailable; running CPU-only.");
+    }
+    if extra_gpu_count > 0 {
+        for i in 0..extra_gpu_count {
+            let label = format!("GPU-{}", i + 1);
+            let s = Synthesizer::builder(ort)
+                .text_analyzer(ojt.clone())
+                .acceleration_mode(AccelerationMode::Gpu)
+                .cpu_num_threads(1)
+                .build()?;
+            extra_gpu_workers.push((label, s));
+        }
     }
     if extra_cpu_count > 0 {
         let cpu_worker_total = if primary_is_gpu {
@@ -940,6 +1108,9 @@ fn main() -> anyhow::Result<()> {
         let model = VoiceModelFile::open(vvm_path)
             .with_context(|| format!("VVM の読み込み失敗: {:?}", vvm_path))?;
         synth.load_voice_model(&model).perform()?;
+        for (_, w) in &extra_gpu_workers {
+            w.load_voice_model(&model).perform()?;
+        }
         for (_, w) in &extra_cpu_workers {
             w.load_voice_model(&model).perform()?;
         }
@@ -953,7 +1124,7 @@ fn main() -> anyhow::Result<()> {
 
     let default_style_id = StyleId::new(args.style_id);
     let total_workers = if use_pool {
-        1 + extra_cpu_workers.len()
+        1 + extra_gpu_workers.len() + extra_cpu_workers.len()
     } else {
         1
     };
@@ -972,12 +1143,15 @@ fn main() -> anyhow::Result<()> {
     } else {
         "CPU"
     };
+    let max_queue = resolve_max_queue(args.max_queue);
     eprintln!(
-        "[bot_stream] ready in {:.0} ms (mode={}, profile={}, workers={}, style_id={}, threads={}, vvms={}, dict={})",
+        "[bot_stream] ready in {:.0} ms (mode={}, profile={}, workers={} [gpu={}, cpu={}], style_id={}, threads={}, vvms={}, dict={})",
         t_load.elapsed().as_secs_f64() * 1000.0,
         mode_label,
         profile_name,
         total_workers,
+        gpu_worker_total,
+        total_workers.saturating_sub(gpu_worker_total),
         args.style_id,
         threads,
         vvm_paths.len(),
@@ -989,10 +1163,13 @@ fn main() -> anyhow::Result<()> {
 
     if args.serve_mux {
         let sjf = !args.no_sjf;
-        let primary_label = if primary_is_gpu { "GPU" } else { "CPU-0" };
+        let primary_label = if primary_is_gpu { "GPU-0" } else { "CPU-0" };
         let mut workers: Vec<(&str, bool, &Synthesizer<OpenJtalk>)> =
-            Vec::with_capacity(1 + extra_cpu_workers.len());
+            Vec::with_capacity(1 + extra_gpu_workers.len() + extra_cpu_workers.len());
         workers.push((primary_label, primary_is_gpu, &synth));
+        for (label, s) in &extra_gpu_workers {
+            workers.push((label.as_str(), true, s));
+        }
         for (label, s) in &extra_cpu_workers {
             workers.push((label.as_str(), false, s));
         }
@@ -1003,7 +1180,7 @@ fn main() -> anyhow::Result<()> {
         std::thread::scope(|scope| {
             let handles: Vec<_> = workers
                 .iter()
-                .map(|&(label, _, ws)| {
+                .map(|&(label, is_gpu, ws)| {
                     scope.spawn(move || {
                         if let Err(err) = synthesize_streaming(
                             ws,
@@ -1011,6 +1188,8 @@ fn main() -> anyhow::Result<()> {
                             "こんにちは、準備完了です。",
                             default_style_id,
                             sample_rate,
+                            None,
+                            is_gpu,
                             None,
                             |_| Ok(()),
                         ) {
@@ -1024,49 +1203,83 @@ fn main() -> anyhow::Result<()> {
             }
         });
         eprintln!(
-            "[bot_stream] mux ready ({} workers, sjf={}, warmup={:.0} ms)",
+            "[bot_stream] mux ready ({} workers, sjf={}, max_queue={}, warmup={:.0} ms)",
             workers.len(),
             sjf,
+            max_queue,
             t_warm.elapsed().as_secs_f64() * 1000.0
         );
 
-        let queue_pair = (
+        let queue_state = (
             Mutex::new(MuxQueue {
                 items: VecDeque::new(),
                 closed: false,
             }),
             Condvar::new(),
+            Condvar::new(),
         );
+        let active_cancels: Mutex<HashMap<u32, Arc<AtomicBool>>> = Mutex::new(HashMap::new());
         let out_lock = Mutex::new(io::stdout());
-        let (q_lock, q_cvar) = &queue_pair;
+        let (q_lock, q_cvar, space_cvar) = &queue_state;
+        let cancels_ref = &active_cancels;
         let out_ref = &out_lock;
 
         std::thread::scope(|scope| {
             let reader_handle = scope.spawn(move || {
                 let stdin = io::stdin();
                 let mut auto_id = 1u32;
+                let mut cancel_buf = Vec::with_capacity(8);
                 for line in stdin.lock().lines() {
                     let Ok(line) = line else {
                         break;
                     };
                     let trimmed = line.trim();
+                    // Handle cancel BEFORE backpressure wait so cancel never blocks on a full queue.
+                    if let Some(cancel_id) = parse_cancel_line(trimmed) {
+                        let removed = {
+                            let mut q = q_lock.lock().expect("mux queue poisoned");
+                            let n = remove_queued_job_by_id(&mut q.items, cancel_id);
+                            if n > 0 {
+                                space_cvar.notify_all();
+                            }
+                            n
+                        };
+                        if removed > 0 {
+                            let _ = write_mux_frame_buffered(out_ref, &mut cancel_buf, cancel_id, &[]);
+                            eprintln!("[bot_stream] mux id={cancel_id} cancelled in queue ({removed})");
+                        }
+                        if let Some(flag) = cancels_ref
+                            .lock()
+                            .expect("cancels mutex poisoned")
+                            .get(&cancel_id)
+                        {
+                            flag.store(true, Ordering::Relaxed);
+                            eprintln!("[bot_stream] mux id={cancel_id} cancel signaled (in-flight)");
+                        }
+                        continue;
+                    }
                     let Some(job) = parse_serve_line(trimmed, auto_id, default_style_id) else {
                         continue;
                     };
                     auto_id = auto_id.wrapping_add(1).max(1);
                     let mut q = q_lock.lock().expect("mux queue poisoned");
+                    while q.items.len() >= max_queue && !q.closed {
+                        q = space_cvar.wait(q).expect("mux queue poisoned");
+                    }
                     q.items.push_back(job);
                     q_cvar.notify_one();
                 }
                 let mut q = q_lock.lock().expect("mux queue poisoned");
                 q.closed = true;
                 q_cvar.notify_all();
+                space_cvar.notify_all();
             });
 
             let worker_handles: Vec<_> = workers
                 .into_iter()
                 .map(|(label, is_gpu, ws)| {
                     scope.spawn(move || {
+                        let mut frame_buf = Vec::with_capacity(16 * 1024);
                         loop {
                             let job = {
                                 let mut q = q_lock.lock().expect("mux queue poisoned");
@@ -1078,6 +1291,7 @@ fn main() -> anyhow::Result<()> {
                                         has_cpu_worker,
                                         sjf,
                                     ) {
+                                        space_cvar.notify_one();
                                         break Some(j);
                                     }
                                     if q.closed && q.items.is_empty() {
@@ -1089,6 +1303,11 @@ fn main() -> anyhow::Result<()> {
                             let Some(job) = job else {
                                 break;
                             };
+                            let cancel_flag = Arc::new(AtomicBool::new(false));
+                            cancels_ref
+                                .lock()
+                                .expect("cancels mutex poisoned")
+                                .insert(job.id, cancel_flag.clone());
                             let result = synthesize_streaming(
                                 ws,
                                 None,
@@ -1096,9 +1315,19 @@ fn main() -> anyhow::Result<()> {
                                 job.style_id,
                                 sample_rate,
                                 job.prosody.as_ref(),
-                                |chunk| write_mux_frame(out_ref, job.id, chunk),
+                                is_gpu,
+                                Some(&cancel_flag),
+                                |chunk| {
+                                    write_mux_frame_buffered(out_ref, &mut frame_buf, job.id, chunk)
+                                },
                             );
-                            if let Err(err) = write_mux_frame(out_ref, job.id, &[]) {
+                            cancels_ref
+                                .lock()
+                                .expect("cancels mutex poisoned")
+                                .remove(&job.id);
+                            if let Err(err) =
+                                write_mux_frame_buffered(out_ref, &mut frame_buf, job.id, &[])
+                            {
                                 eprintln!(
                                     "[bot_stream] mux id={} [{label}] eof write error: {err:#}",
                                     job.id
@@ -1111,6 +1340,9 @@ fn main() -> anyhow::Result<()> {
                                         "[bot_stream] mux id={} [{label}] TTFA={:.1} ms | total={:.1} ms | audio={:.0} ms",
                                         job.id, ttfa, total, audio_ms
                                     );
+                                }
+                                Err(err) if err.is::<Cancelled>() => {
+                                    eprintln!("[bot_stream] mux id={} [{label}] cancelled", job.id);
                                 }
                                 Err(err) => {
                                     eprintln!(
@@ -1140,6 +1372,8 @@ fn main() -> anyhow::Result<()> {
             "こんにちは、準備完了です。",
             default_style_id,
             sample_rate,
+            None,
+            true,
             None,
             |_| Ok(()),
         ) {
@@ -1202,6 +1436,8 @@ fn main() -> anyhow::Result<()> {
                 style_id,
                 sample_rate,
                 prosody_opt.as_ref(),
+                true,
+                None,
                 |chunk| write_pcm_frame(&mut out, chunk),
             );
             out.write_all(&0u32.to_le_bytes())?;
@@ -1228,7 +1464,7 @@ fn main() -> anyhow::Result<()> {
     if let Some(dir) = args.stdin_dir {
         std::fs::create_dir_all(&dir)?;
         let stdin = io::stdin();
-        if !extra_cpu_workers.is_empty() || synth_cpu.is_some() {
+        if !extra_gpu_workers.is_empty() || !extra_cpu_workers.is_empty() || synth_cpu.is_some() {
             let lines: Vec<String> = stdin
                 .lock()
                 .lines()
@@ -1238,20 +1474,23 @@ fn main() -> anyhow::Result<()> {
                 .filter(|l| !l.is_empty())
                 .collect();
             let next_idx = AtomicUsize::new(0);
-            let primary_label = if primary_is_gpu { "GPU" } else { "CPU-0" };
-            let mut workers: Vec<(&str, &Synthesizer<OpenJtalk>)> = Vec::new();
-            workers.push((primary_label, &synth));
+            let primary_label = if primary_is_gpu { "GPU-0" } else { "CPU-0" };
+            let mut workers: Vec<(&str, bool, &Synthesizer<OpenJtalk>)> = Vec::new();
+            workers.push((primary_label, primary_is_gpu, &synth));
+            for (label, s) in &extra_gpu_workers {
+                workers.push((label.as_str(), true, s));
+            }
             if let Some(cpu_s) = synth_cpu.as_ref() {
-                workers.push(("CPU", cpu_s));
+                workers.push(("CPU", false, cpu_s));
             }
             for (label, s) in &extra_cpu_workers {
-                workers.push((label.as_str(), s));
+                workers.push((label.as_str(), false, s));
             }
             let mut results: Vec<anyhow::Result<()>> = Vec::new();
             std::thread::scope(|scope| {
                 let handles: Vec<_> = workers
                     .into_iter()
-                    .map(|(label, worker_synth)| {
+                    .map(|(label, is_gpu, worker_synth)| {
                         let lines_ref = &lines;
                         let next_ref = &next_idx;
                         let dir_ref = &dir;
@@ -1268,6 +1507,8 @@ fn main() -> anyhow::Result<()> {
                                     &lines_ref[i],
                                     default_style_id,
                                     sample_rate,
+                                    None,
+                                    is_gpu,
                                     None,
                                     |c| {
                                         pcm.extend_from_slice(c);
@@ -1317,6 +1558,8 @@ fn main() -> anyhow::Result<()> {
                     default_style_id,
                     sample_rate,
                     None,
+                    true,
+                    None,
                     |c| {
                         pcm.extend_from_slice(c);
                         Ok(())
@@ -1353,6 +1596,8 @@ fn main() -> anyhow::Result<()> {
             default_style_id,
             sample_rate,
             None,
+            true,
+            None,
             |c| {
                 handle.write_all(c)?;
                 handle.flush()?;
@@ -1373,6 +1618,8 @@ fn main() -> anyhow::Result<()> {
             text,
             default_style_id,
             sample_rate,
+            None,
+            true,
             None,
             |c| {
                 pcm.extend_from_slice(c);
@@ -1432,18 +1679,19 @@ mod tests {
     #[test]
     fn sjf_and_device_affinity_selection_works() {
         let style = StyleId::new(3);
-        let make = |id: u32, text: &str, dev: Option<&str>| MuxJob {
+        let make = |id: u32, text: &str, dev: Option<&str>, priority: i32| MuxJob {
             id,
             text: text.to_string(),
             style_id: style,
             prosody: None,
             device_affinity: dev.map(str::to_string),
+            priority,
         };
 
         let mut q = VecDeque::from([
-            make(1, "これはとても長い読み上げ文章のテストです。", None),
-            make(2, "はい", Some("gpu")),
-            make(3, "了解です", Some("cpu")),
+            make(1, "これはとても長い読み上げ文章のテストです。", None, 0),
+            make(2, "はい", Some("gpu"), 0),
+            make(3, "了解です", Some("cpu"), 0),
         ]);
 
         // CPU worker skips GPU-pinned id=2, picks CPU-pinned id=3 over longer auto id=1 (SJF).
@@ -1459,12 +1707,84 @@ mod tests {
         assert_eq!(j.id, 1);
 
         // When no GPU worker exists, "gpu"-pinned job must still be picked by CPU worker (no deadlock).
-        let mut q_fallback = VecDeque::from([make(9, "fallback", Some("gpu"))]);
+        let mut q_fallback = VecDeque::from([make(9, "fallback", Some("gpu"), 0)]);
         assert_eq!(
             select_next_job(&mut q_fallback, false, false, true, true)
                 .unwrap()
                 .id,
             9
         );
+
+        // Higher priority beats shorter text; equal priority falls back to SJF.
+        let mut q_prio = VecDeque::from([
+            make(10, "短", None, 0),
+            make(11, "これは緊急メッセージで少し長めです", None, 10),
+            make(12, "緊急", None, 10),
+        ]);
+        assert_eq!(
+            select_next_job(&mut q_prio, false, false, true, true)
+                .unwrap()
+                .id,
+            12
+        );
+        assert_eq!(
+            select_next_job(&mut q_prio, false, false, true, true)
+                .unwrap()
+                .id,
+            11
+        );
+        assert_eq!(
+            select_next_job(&mut q_prio, false, false, true, true)
+                .unwrap()
+                .id,
+            10
+        );
+    }
+
+    #[test]
+    fn cancel_parsing_and_queue_removal_work() {
+        assert_eq!(parse_cancel_line(r#"{"cancel": 7}"#), Some(7));
+        assert_eq!(parse_cancel_line(r#"{"id":7,"text":"hi"}"#), None);
+        assert_eq!(parse_cancel_line("plain text"), None);
+
+        let style = StyleId::new(3);
+        let mut q = VecDeque::from([
+            MuxJob {
+                id: 1,
+                text: "a".to_string(),
+                style_id: style,
+                prosody: None,
+                device_affinity: None,
+                priority: 0,
+            },
+            MuxJob {
+                id: 7,
+                text: "b".to_string(),
+                style_id: style,
+                prosody: None,
+                device_affinity: None,
+                priority: 0,
+            },
+            MuxJob {
+                id: 2,
+                text: "c".to_string(),
+                style_id: style,
+                prosody: None,
+                device_affinity: None,
+                priority: 0,
+            },
+        ]);
+        assert_eq!(remove_queued_job_by_id(&mut q, 7), 1);
+        assert_eq!(q.len(), 2);
+        assert!(q.iter().all(|j| j.id != 7));
+    }
+
+    #[test]
+    fn gpu_worker_resolution_respects_caps() {
+        assert_eq!(resolve_gpu_workers(0, 4, false), 0);
+        assert_eq!(resolve_gpu_workers(0, 4, true), 1);
+        assert_eq!(resolve_gpu_workers(2, 4, true), 2);
+        assert_eq!(resolve_gpu_workers(9, 6, true), 4);
+        assert_eq!(resolve_gpu_workers(3, 2, true), 2);
     }
 }

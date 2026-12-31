@@ -58,7 +58,8 @@ Lightweight, low-latency, CPU / GPU (CUDA / DirectML) & multi-environment unoffi
   - Discord / チャット向け正規化（URL・メンション・絵文字・単位・日付・同形異音語・改行・箇条書き）
   - 15-tap Blackman 窓ハーフバンド FIR 2× アップサンプラー（`--sample-rate 48000`）
 - **GPU 最適化 & CPU+GPU 同時併用（v0.2）**
-  - **CUDA**: TF32 / ConvBias 融合 / `GraphOptimizationLevel::All` / `mem_pattern=false` / `SameAsRequested` VRAM 拡張戦略 / 上限指定（`VV_GPU_MEM_LIMIT_MB`） / デバイス選択（`VV_GPU_DEVICE_ID`）
+  - **CUDA**: TF32 / ConvBias 融合 / **NHWC（Tensor Core）** / **Conv1D NC1D** / **ConvMaxWorkspace** / `GraphOptimizationLevel::All` / `mem_pattern=false` / `SameAsRequested` VRAM 拡張戦略 / 上限指定（`VV_GPU_MEM_LIMIT_MB`） / デバイス選択（`VV_GPU_DEVICE_ID`）
+  - **GPU 適応チャンクサイズ & 1 スレッド化**: GPU モード時は初回チャンク長（TTFA）を維持したまま 2 番目以降のチャンクを拡大（既定 `1.2 s` / `48` モーラ）してカーネル起動・PCIe 転送を削減。GPU セッションのホスト側 CPU スレッドも `1` に抑え、CPU ワーカーとの競合を防止
   - **DirectML**: 既定で `PerformancePreference::HighPerformance` を選択し、dGPU + iGPU 搭載ノート PC でも外部 GPU を自動利用
   - **Hybrid 分離配置**: 小さな `pd.bin` / `pi.bin` は常に CPU 1 スレッド固定（PCIe 転送遅延を回避）。`gfi.bin` も既定は CPU（`--profile hybrid` / `VV_GPU_GFI=0`）、重負荷時は `--profile gpu` / `VV_GPU_GFI=1` で GPU へオフロード可能
   - **Dual CPU+GPU 同時実行（`--device dual` / `--profile dual`）**: GPU エンジンと CPU エンジンを同時保持（Open JTalk 辞書 103 MB は `Arc` 共有で重複メモリゼロ）。長文では **1 文目を GPU で配信しながら 2 文目を CPU で同時レンダリング**、`--stdin-dir` バッチでは **GPU + CPU の 2 ワーカーで別々の WAV を並列生成**、JSON リクエストでは発話ごとの `"device": "cpu" | "gpu" | "auto"` ルーティングが可能
@@ -198,9 +199,12 @@ dl/
 ```
 
 - **入力 (`stdin`)**: 1 行 = 1 リクエスト（JSON または平文）
-  - JSON 例: `{"id":1,"text":"こんにちは！","style_id":3,"device":"auto"}`（`device` は `cpu` / `gpu` / `auto`）
-- **出力 (`stdout`)**: `[u32le id][u32le 長さ][PCM バイト列]` のフレーム列を逐次返却し、各発話の終了時に `[u32le id][0u32le]` を送信
-- **スケジューリング**: 既定で **短文優先（SJF）** のため、長文の後ろに短い返答が詰まりません（FIFO にしたい場合は `--no-sjf`）。ワーカー間で Open JTalk 辞書は `Arc` 共有され、起動時に全ワーカーを並列ウォームアップします。
+  - JSON 例: `{"id":1,"text":"こんにちは！","style_id":3,"device":"auto","priority":0}`（`device`: `cpu` / `gpu` / `auto`、`priority`: 大きいほど優先）
+  - **リアルタイム中断（barge-in）**: `{"cancel":1}` を送ると待機中・実行中の該当 ID を即座にキャンセルし、`[id][0]` を返してワーカーを解放（キュー満杯時でもブロックされません）
+- **出力 (`stdout`)**: `[u32le id][u32le 長さ][PCM バイト列]` のフレーム列を逐次返却し、各発話の終了時に `[u32le id][0u32le]` を送信（ワーカーごとの再利用バッファによる単一 `write_all` 書き出し）
+- **スケジューリング**: 既定で **優先度（`priority`）→ 短文優先（SJF）** のため、長文の後ろに短い返答や緊急通知が詰まりません（FIFO にしたい場合は `--no-sjf`）。ワーカー間で Open JTalk 辞書は `Arc` 共有され、起動時に全ワーカーを並列ウォームアップします。
+- **複数 GPU ワーカー & バックプレッシャー**: `--gpu-workers 2 --workers 4` で複数 GPU ストリーム + CPU ワーカーを同時運用でき、`--max-queue 64` でリクエスト洪水時の OOM を防ぎます。
+- **CPU プール競合ゼロ**: 複数 CPU ワーカー実行時は入れ子先読みスレッドを自動抑止し、コアあたりの実効スループットを最大化します。
 - バッチ生成（`--stdin-dir`）でも `--workers 2` 以上を指定すると複数 WAV を並列生成します。
 
 ### 自動チューニングの再実行（CPU / GPU / ハイブリッド）
@@ -243,6 +247,8 @@ flowchart LR
 | `--profile <NAME>` | `VV_PROFILE` | `auto`（`auto` / `low-ram` / `balanced` / `max-speed` / `hybrid` / `gpu` / `dual`） |
 | `--serve-mux` | — | 複数発話の同時並列ストリーミング（`[id][len][PCM]`、直列 `--serve-stdio` は不変） |
 | `--workers <N>` | `VV_WORKERS` | `0`（直列は `1`、`--serve-mux` / `dual` は自動 `2`、上限 `8`） |
+| `--gpu-workers <N>` | `VV_GPU_WORKERS` | `0`（GPU 利用可能時に `1`、上限 `4`） |
+| `--max-queue <N>` | `VV_MAX_QUEUE` | `64`（`--serve-mux` キュー上限・バックプレッシャー制御） |
 | `--no-sjf` | — | `--serve-mux` の短文優先（SJF）を無効化して FIFO 順にする |
 | `--list-devices` | — | 利用可能な CPU / CUDA / DirectML を JSON 出力して終了 |
 | `--threads <N>` | `VV_THREADS` | `0`（cgroup クォータ考慮の論理コア数から自動決定） |
@@ -261,6 +267,11 @@ flowchart LR
 | `VV_CUDA_CONV_SEARCH` | CUDA 畳み込みアルゴリズム探索（既定 `heuristic` / `exhaustive` / `default`） |
 | `VV_GPU_TF32=0` | CUDA TF32 演算を無効化（既定 `1` 有効） |
 | `VV_GPU_FUSE_CONV_BIAS=0` | CUDA Conv+Bias 融合を無効化（既定 `1` 有効） |
+| `VV_GPU_PREFER_NHWC=0` | CUDA NHWC（Tensor Core）レイアウト優先を無効化（既定 `1` 有効） |
+| `VV_GPU_CONV1D_NC1D=0` | CUDA Conv1D NC1D 最適化を無効化（既定 `1` 有効） |
+| `VV_GPU_CONV_MAX_WORKSPACE=0` | CUDA cuDNN 最大ワークスペース許可を無効化（既定 `1` 有効） |
+| `VV_GPU_SEGMENT_SECS` | GPU モード時の 2 番目以降チャンク長秒（既定 `1.2`） |
+| `VV_GPU_UNIT_MORAS` | GPU モード時の単位モーラ数（既定 `48`） |
 | `VV_TTFA_NO_CPU_ARENA=1` | 全セッションの CPU Arena を OFF（メモリ最小化、Total 速度はやや低下） |
 | `VV_TTFA_NON_PLOSIVE_CTX=192` | 非破裂音始まりの P8 右文脈フレーム数（破裂音は `24` 固定） |
 | `VV_TTFA_AUTO_COMMA=0` | 長文の疎な読点（`、`）自動挿入を無効化 |

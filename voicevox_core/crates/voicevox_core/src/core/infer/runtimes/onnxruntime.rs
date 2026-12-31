@@ -320,6 +320,8 @@ impl InferenceRuntime for self::blocking::Onnxruntime {
             .and_then(|v| v.parse::<u16>().ok())
         {
             Some(n) => n,
+            // GPU セッションはホスト側 intra-op スレッドを 1 に抑え、Dual / --serve-mux 時の CPU ワーカーとの競合を防ぐ。
+            None if !is_cpu => 1,
             // 音高・継続長モデル（pd/pi）は小さな演算が多く、明示指定がない限り1スレッドが最速かつ省メモリ。
             // gfi (SessionRole::Normal) は 12 スレッド維持が最速（VV_TTFA_NORMAL_THREADS で上書き可）。
             None => match options.role {
@@ -383,7 +385,7 @@ impl InferenceRuntime for self::blocking::Onnxruntime {
         }
         let inter_threads = env_for("INTER_THREADS", "VV_TTFA_INTER_THREADS")
             .and_then(|v| v.parse::<usize>().ok())
-            .or(if is_cpu { Some(1) } else { None });
+            .or(Some(1));
         if let Some(inter_threads) = inter_threads {
             builder = builder
                 .with_inter_threads(inter_threads)
@@ -1110,13 +1112,22 @@ fn build_cuda_ep() -> CUDAExecutionProvider {
     let tf32 = parse_bool_default_true(std::env::var("VV_GPU_TF32").ok().as_deref());
     let fuse_conv_bias =
         parse_bool_default_true(std::env::var("VV_GPU_FUSE_CONV_BIAS").ok().as_deref());
+    let prefer_nhwc =
+        parse_bool_default_true(std::env::var("VV_GPU_PREFER_NHWC").ok().as_deref());
+    let conv1d_nc1d =
+        parse_bool_default_true(std::env::var("VV_GPU_CONV1D_NC1D").ok().as_deref());
+    let conv_max_ws =
+        parse_bool_default_true(std::env::var("VV_GPU_CONV_MAX_WORKSPACE").ok().as_deref());
 
     let mut ep = CUDAExecutionProvider::default()
         .with_device_id(device_id)
         .with_arena_extend_strategy(arena_strategy)
         .with_conv_algorithm_search(conv_search)
         .with_tf32(tf32)
-        .with_fuse_conv_bias(fuse_conv_bias);
+        .with_fuse_conv_bias(fuse_conv_bias)
+        .with_prefer_nhwc(prefer_nhwc)
+        .with_conv1d_pad_to_nc1d(conv1d_nc1d)
+        .with_conv_max_workspace(conv_max_ws);
     if let Some(limit) = mem_limit {
         ep = ep.with_memory_limit(limit);
     }

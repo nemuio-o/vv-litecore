@@ -2342,10 +2342,40 @@ impl<'a, A: AsyncExt> UnitSynthesisStreamInner<'a, A> {
         synthesizer: InnerRefWithoutTextAnalyzer<'a, A>,
         audio_query: &'_ AudioQuery,
         style_id: StyleId,
-        options: UnitStreamingSynthesisOptions<A>,
+        mut options: UnitStreamingSynthesisOptions<A>,
     ) -> crate::Result<Self> {
         // 話者がいなければ、従来の`streaming_synthesis`と同じくここでエラーにする
         synthesizer.status().ids_for::<StreamingTalkDomain>(style_id)?;
+
+        // GPU モードでは初回チャンク長（TTFA）を維持しつつ、2 番目以降のチャンクを大きくして
+        // カーネル起動・PCIe 転送オーバーヘッドを大幅に削減する。
+        if synthesizer.is_gpu_mode() {
+            if std::env::var("VV_TTFA_SEGMENT_SECS")
+                .ok()
+                .filter(|v| !v.is_empty())
+                .is_none()
+            {
+                let gpu_seg = std::env::var("VV_GPU_SEGMENT_SECS")
+                    .ok()
+                    .and_then(|v| v.parse::<f64>().ok())
+                    .filter(|v| *v > 0.0)
+                    .unwrap_or(1.2);
+                options.segmentation.segment_length_in_secs = gpu_seg;
+                options.segmentation.max_segment_length_in_secs = Some(gpu_seg.max(2.0));
+            }
+            if std::env::var("VV_TTFA_UNIT_MORAS")
+                .ok()
+                .filter(|v| !v.is_empty())
+                .is_none()
+            {
+                let gpu_moras = std::env::var("VV_GPU_UNIT_MORAS")
+                    .ok()
+                    .and_then(|v| v.parse::<usize>().ok())
+                    .filter(|v| *v > 0)
+                    .unwrap_or(48);
+                options.plan.unit_moras = gpu_moras;
+            }
+        }
 
         let upspeak = options.synthesis.enable_interrogative_upspeak;
         let Saturating(frame_length) = audio_query
