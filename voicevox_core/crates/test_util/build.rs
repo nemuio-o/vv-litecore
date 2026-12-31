@@ -17,6 +17,19 @@ mod typing;
 const DIC_DIR_NAME: &str = "open_jtalk_dic_utf_8-1.11";
 
 fn main() -> anyhow::Result<()> {
+    println!("cargo:rerun-if-env-changed=VV_SKIP_TEST_UTIL_DOWNLOAD");
+    if env::var_os("VV_SKIP_TEST_UTIL_DOWNLOAD").is_some() {
+        let out_dir = &Utf8PathBuf::from(env::var("OUT_DIR").unwrap());
+        let dist = &Utf8Path::new(env!("CARGO_MANIFEST_DIR")).join("data");
+        fs_err::create_dir_all(dist)?;
+        fs_err::write(out_dir.join("onnxruntime-dylib-path.txt"), "")?;
+        create_sample_voice_model_file(out_dir, dist)?;
+        generate_example_data_json(dist.as_ref())?;
+        println!("cargo:rerun-if-changed=build.rs");
+        println!("cargo:rerun-if-changed=src/typing.rs");
+        return Ok(());
+    }
+
     // Tokio内で`reqwest::blocking`を使ったらどうやら駄目らしいので、これだけTokioの外で実行
     let onnxruntime_path = &build_features::download::download(false)?;
 
@@ -89,42 +102,44 @@ fn copy_onnxruntime(src: &Utf8Path, out_dir: &Path, dist: &Utf8Path) -> io::Resu
 fn create_sample_voice_model_file(out_dir: &Utf8Path, dist: &Utf8Path) -> anyhow::Result<()> {
     const SRC: &str = "../../model/sample.vvm";
 
-    let files = fs_err::read_dir(SRC)?
-        .map(|entry| {
-            let entry = entry?;
-            let md = entry.metadata()?;
-            ensure!(!md.is_dir(), "directory in {SRC}");
-            let mtime = md.modified()?;
-            let name = entry
-                .file_name()
-                .into_string()
-                .map_err(|name| anyhow!("{name:?}"))?;
-            Ok((name, entry.path(), mtime))
-        })
-        .collect::<anyhow::Result<Vec<_>>>()?;
-
     let output_dir = &dist.join("model");
     let output_file = &output_dir.join("sample.vvm");
 
-    let up_to_date = fs_err::metadata(output_file)
-        .and_then(|md| md.modified())
-        .map(|t1| files.iter().all(|&(_, _, t2)| t1 >= t2));
-    let up_to_date = match up_to_date {
-        Ok(p) => p,
-        Err(e) if e.kind() == io::ErrorKind::NotFound => false,
-        Err(e) => return Err(e.into()),
-    };
+    if Path::new(SRC).exists() {
+        let files = fs_err::read_dir(SRC)?
+            .map(|entry| {
+                let entry = entry?;
+                let md = entry.metadata()?;
+                ensure!(!md.is_dir(), "directory in {SRC}");
+                let mtime = md.modified()?;
+                let name = entry
+                    .file_name()
+                    .into_string()
+                    .map_err(|name| anyhow!("{name:?}"))?;
+                Ok((name, entry.path(), mtime))
+            })
+            .collect::<anyhow::Result<Vec<_>>>()?;
 
-    if !up_to_date {
-        let mut zip = ZipWriter::new(Cursor::new(vec![]));
-        for (name, path, _) in files {
-            let content = &fs_err::read(path)?;
-            zip.start_file(name, FileOptions::default().compression_level(Some(0)))?;
-            zip.write_all(content)?;
+        let up_to_date = fs_err::metadata(output_file)
+            .and_then(|md| md.modified())
+            .map(|t1| files.iter().all(|&(_, _, t2)| t1 >= t2));
+        let up_to_date = match up_to_date {
+            Ok(p) => p,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => false,
+            Err(e) => return Err(e.into()),
+        };
+
+        if !up_to_date {
+            let mut zip = ZipWriter::new(Cursor::new(vec![]));
+            for (name, path, _) in files {
+                let content = &fs_err::read(path)?;
+                zip.start_file(name, FileOptions::default().compression_level(Some(0)))?;
+                zip.write_all(content)?;
+            }
+            let zip = zip.finish()?;
+            fs_err::create_dir_all(output_dir)?;
+            fs_err::write(output_file, zip.get_ref())?;
         }
-        let zip = zip.finish()?;
-        fs_err::create_dir_all(output_dir)?;
-        fs_err::write(output_file, zip.get_ref())?;
     }
 
     fs_err::write(

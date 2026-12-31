@@ -47,7 +47,13 @@ jobs:
 
       - name: Build portable binaries (without target-cpu=native)
         working-directory: voicevox_core
+        env:
+          VV_SKIP_TEST_UTIL_DOWNLOAD: "1"
         run: cargo build -p voicevox_core --features load-onnxruntime --release --example bot_stream --example dic_v2_tool
+
+      - name: Export Rust dependency licenses
+        shell: bash
+        run: python tools/export_rust_licenses.py --manifest-path voicevox_core/Cargo.toml --out dist_licenses/THIRD_PARTY_RUST_LICENSES.txt
 
       - name: Build Open JTalk dictionary v3
         shell: bash
@@ -61,13 +67,16 @@ jobs:
         shell: pwsh
         run: |
           $pkg = "vv-litecore-${{ matrix.target_name }}"
-          New-Item -ItemType Directory -Force -Path "$pkg\dl", "$pkg\tools", "$pkg\scripts" | Out-Null
+          New-Item -ItemType Directory -Force -Path "$pkg\dl", "$pkg\tools", "$pkg\scripts", "$pkg\licenses" | Out-Null
           Copy-Item "voicevox_core\target\release\examples\bot_stream.exe" "$pkg\"
           Copy-Item "dl\open_jtalk_dic_v3" "$pkg\dl\" -Recurse
           Copy-Item "tools\autotune.py" "$pkg\tools\"
           Copy-Item "scripts\setup.ps1" "$pkg\scripts\"
           Copy-Item "README.md", "LICENSE", "THIRD_PARTY_LICENSES.md" "$pkg\"
-          Copy-Item "ojt-local\open_jtalk\src\mecab-naist-jdic\COPYING" "$pkg\COPYING"
+          Copy-Item "ojt-local\open_jtalk\src\mecab-naist-jdic\COPYING" "$pkg\licenses\COPYING-openjtalk-naist-unidic"
+          Copy-Item "ojt-local\open_jtalk\src\mecab\COPYING" "$pkg\licenses\COPYING-mecab"
+          Copy-Item "ojt-local\open_jtalk-rs\LICENCE" "$pkg\licenses\LICENCE-open_jtalk-rs"
+          Copy-Item "dist_licenses\THIRD_PARTY_RUST_LICENSES.txt" "$pkg\licenses\THIRD_PARTY_RUST_LICENSES.txt"
           Compress-Archive -Path $pkg -DestinationPath "$pkg.zip" -Force
 
       - name: Package release archive (Linux / macOS)
@@ -75,7 +84,7 @@ jobs:
         shell: bash
         run: |
           pkg="vv-litecore-${{ matrix.target_name }}"
-          mkdir -p "$pkg/dl" "$pkg/tools" "$pkg/scripts"
+          mkdir -p "$pkg/dl" "$pkg/tools" "$pkg/scripts" "$pkg/licenses"
           cp voicevox_core/target/release/examples/bot_stream "$pkg/"
           chmod +x "$pkg/bot_stream"
           cp -r dl/open_jtalk_dic_v3 "$pkg/dl/"
@@ -83,7 +92,10 @@ jobs:
           cp scripts/setup.sh "$pkg/scripts/"
           chmod +x "$pkg/scripts/setup.sh"
           cp README.md LICENSE THIRD_PARTY_LICENSES.md "$pkg/"
-          cp ojt-local/open_jtalk/src/mecab-naist-jdic/COPYING "$pkg/COPYING"
+          cp ojt-local/open_jtalk/src/mecab-naist-jdic/COPYING "$pkg/licenses/COPYING-openjtalk-naist-unidic"
+          cp ojt-local/open_jtalk/src/mecab/COPYING "$pkg/licenses/COPYING-mecab"
+          cp ojt-local/open_jtalk-rs/LICENCE "$pkg/licenses/LICENCE-open_jtalk-rs"
+          cp dist_licenses/THIRD_PARTY_RUST_LICENSES.txt "$pkg/licenses/THIRD_PARTY_RUST_LICENSES.txt"
           tar -czf "$pkg.tar.gz" "$pkg"
 
       - name: Upload release archive artifact

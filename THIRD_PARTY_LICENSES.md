@@ -20,7 +20,7 @@ Full upstream license texts are preserved in:
 - `ojt-local/open_jtalk/src/mecab/COPYING`
 - `ojt-local/open_jtalk/src/mecab-naist-jdic/COPYING`
 
-Prebuilt GitHub Release archives also bundle `LICENSE`, `THIRD_PARTY_LICENSES.md`, and `COPYING` to comply with BSD 3-Clause / MIT binary redistribution terms.
+Prebuilt GitHub Release archives also bundle `LICENSE`, `THIRD_PARTY_LICENSES.md`, and `licenses/` (`COPYING-openjtalk-naist-unidic`, `COPYING-mecab`, `LICENCE-open_jtalk-rs`, `THIRD_PARTY_RUST_LICENSES.txt`) to comply with BSD 3-Clause / Apache-2.0 / MIT binary redistribution terms.
 
 ## Not Bundled (Downloaded Separately via Official Downloader)
 

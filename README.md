@@ -176,3 +176,4 @@ python3 tools/autotune.py --ort <ORT_PATH> --vvm <VVM_PATH> --dict-dir dl/open_j
 
 - 本リポジトリのソースコード: [MIT License](LICENSE)
 - 同梱する上流コンポーネントおよび音声モデルに関する注意事項: [THIRD_PARTY_LICENSES.md](THIRD_PARTY_LICENSES.md)
+- **生成音声の公開について**: VOICEVOX の音声モデル（`.vvm`）を使用して生成した音声を公開する場合は、各キャラクターの利用規約を遵守し、必須のクレジット表記（`VOICEVOX:<キャラクター名>`）を行ってください。

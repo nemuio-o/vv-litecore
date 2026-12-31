@@ -30,8 +30,10 @@ jobs:
           python-version: "3.11"
 
       - name: Check Python scripts syntax
-        run: python -m py_compile tools/build_openjtalk_dic_v2.py tools/autotune.py
+        run: python -m py_compile tools/build_openjtalk_dic_v2.py tools/autotune.py tools/export_rust_licenses.py
 
       - name: Cargo check (bot_stream & dic_v2_tool)
         working-directory: voicevox_core
+        env:
+          VV_SKIP_TEST_UTIL_DOWNLOAD: "1"
         run: cargo check -p voicevox_core --features load-onnxruntime --example bot_stream --example dic_v2_tool
