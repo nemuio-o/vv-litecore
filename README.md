@@ -57,10 +57,18 @@ Lightweight, low-latency, CPU / GPU (CUDA / DirectML) & multi-environment unoffi
   - `modern_v2.csv`（498 語）＋ 重複削除済み `unidic-csj.csv` の辞書構築スクリプト（`sys.dic` 約 103 MB）
   - Discord / チャット向け正規化（URL・メンション・絵文字・単位・日付・同形異音語・改行・箇条書き）
   - 15-tap Blackman 窓ハーフバンド FIR 2× アップサンプラー（`--sample-rate 48000`）
-- **GPU 最適化 & ハイブリッド推論（v0.2）**
+- **GPU 最適化 & CPU+GPU 同時併用（v0.2）**
   - **CUDA**: TF32 / ConvBias 融合 / `GraphOptimizationLevel::All` / `mem_pattern=false` / `SameAsRequested` VRAM 拡張戦略 / 上限指定（`VV_GPU_MEM_LIMIT_MB`） / デバイス選択（`VV_GPU_DEVICE_ID`）
   - **DirectML**: 既定で `PerformancePreference::HighPerformance` を選択し、dGPU + iGPU 搭載ノート PC でも外部 GPU を自動利用
   - **Hybrid 分離配置**: 小さな `pd.bin` / `pi.bin` は常に CPU 1 スレッド固定（PCIe 転送遅延を回避）。`gfi.bin` も既定は CPU（`--profile hybrid` / `VV_GPU_GFI=0`）、重負荷時は `--profile gpu` / `VV_GPU_GFI=1` で GPU へオフロード可能
+  - **Dual CPU+GPU 同時実行（`--device dual` / `--profile dual`）**: GPU エンジンと CPU エンジンを同時保持（Open JTalk 辞書 103 MB は `Arc` 共有で重複メモリゼロ）。長文では **1 文目を GPU で配信しながら 2 文目を CPU で同時レンダリング**、`--stdin-dir` バッチでは **GPU + CPU の 2 ワーカーで別々の WAV を並列生成**、JSON リクエストでは発話ごとの `"device": "cpu" | "gpu" | "auto"` ルーティングが可能
+
+| 実行モード | `--device` / `--profile` | 仕組み・使いどころ |
+| :--- | :--- | :--- |
+| **CPU** | `cpu` / `balanced`・`low-ram`・`max-speed` | GPU 不要・最小メモリ。省電力サーバー / ノート PC 向け |
+| **Hybrid** | `gpu` / `hybrid` | `pd`・`pi`・`gfi` を CPU、重いボコーダ（`ras`）だけ GPU |
+| **Full GPU** | `gpu` / `gpu` | `gfi` と `ras` を GPU へオフロード（高スループット向け） |
+| **Dual (CPU+GPU)** | `dual` / `dual` | **GPU エンジンと CPU エンジンを同時並列稼働**（長文 2 文同時・バッチ 2 並列・発話単位振り分け） |
 - **マルチ環境最適化 & 自動チューニング（v0.2）**
   - 実行プロファイル（`auto` / `low-ram` / `balanced` / `max-speed` / `hybrid` / `gpu`）
   - **Linux コンテナ対応**: cgroup v1 / v2 の CPU クォータ（`cpu.max` / `cfs_quota_us`）を自動検出してスレッド数を適正クランプ
@@ -172,7 +180,7 @@ dl/
 
 - **入力 (`stdin`)**: 1 行 = 1 発話（UTF-8 平文、または JSON）
   - 平文例: `こんにちは、テストです。`
-  - JSON 例（発話単位の話者・プロソディ制御）: `{"text":"こんにちは！","style_id":3,"speed":1.1,"pitch":0.02,"intonation":1.1,"volume":1.0}`
+  - JSON 例（発話単位の話者・プロソディ・デバイス制御）: `{"text":"こんにちは！","style_id":3,"speed":1.1,"pitch":0.02,"intonation":1.1,"volume":1.0,"device":"auto"}`（`device` は Dual モード時に `cpu` / `gpu` / `auto` で振り分け可）
 - **出力 (`stdout`)**: `[u32le 長さ][PCM バイト列]` のフレーム列を逐次出力し、発話終了時に `0u32le` を送信
 - **複数 VVM の同時ロード**: `--vvm dl/.../0.vvm --vvm dl/.../1.vvm`（環境変数 `VV_VVM_PATH` ではカンマ区切り）
 - **デバイス一覧確認**: `./bot_stream --list-devices`（`{"cpu":true,"cuda":...,"dml":...}` を JSON 出力）
@@ -211,10 +219,10 @@ flowchart LR
 | `--onnxruntime <PATH>` | `VV_ORT_LIB` | `dl/product/voicevox_core/onnxruntime/lib/` から OS 別ファイル名を自動検出 |
 | `--vvm <PATH>`（複数回可） | `VV_VVM_PATH`（カンマ区切り可） | `dl/product/voicevox_core/models/vvms/0.vvm` |
 | `--dict-dir <PATH>` | `VV_DICT_DIR` | `dl/open_jtalk_dic_v3` → `v2` → `open_jtalk_dic_utf_8-1.11` |
-| `--device <MODE>` | `VV_DEVICE` | `cpu`（`auto` / `cpu` / `gpu`） |
+| `--device <MODE>` | `VV_DEVICE` | `cpu`（`auto` / `cpu` / `gpu` / `dual`） |
 | `--gpu-backend <BACKEND>` | `VV_GPU_BACKEND` | `auto`（`auto` / `cuda` / `dml`） |
 | `--gpu-device-id <ID>` | `VV_GPU_DEVICE_ID` | `0`（DirectML 未指定時は `HighPerformance` GPU 自動選択） |
-| `--profile <NAME>` | `VV_PROFILE` | `auto`（`auto` / `low-ram` / `balanced` / `max-speed` / `hybrid` / `gpu`） |
+| `--profile <NAME>` | `VV_PROFILE` | `auto`（`auto` / `low-ram` / `balanced` / `max-speed` / `hybrid` / `gpu` / `dual`） |
 | `--list-devices` | — | 利用可能な CPU / CUDA / DirectML を JSON 出力して終了 |
 | `--threads <N>` | `VV_THREADS` | `0`（cgroup クォータ考慮の論理コア数から自動決定） |
 | `--sample-rate <HZ>` | `VV_SAMPLE_RATE` | `24000`（`48000` で 15-tap Blackman FIR 2× アップサンプリング） |

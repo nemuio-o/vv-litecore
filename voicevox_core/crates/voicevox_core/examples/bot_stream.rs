@@ -11,6 +11,7 @@ use std::{
     fs::File,
     io::{self, BufRead as _, BufWriter, Write as _},
     path::PathBuf,
+    sync::atomic::{AtomicUsize, Ordering},
     time::Instant,
 };
 
@@ -63,7 +64,7 @@ struct Args {
     #[arg(long)]
     vvm: Vec<PathBuf>,
 
-    /// 推論デバイス（auto / cpu / gpu; 未指定時は VV_DEVICE または cpu）
+    /// 推論デバイス（auto / cpu / gpu / dual; 未指定時は VV_DEVICE または cpu）
     #[arg(long)]
     device: Option<String>,
 
@@ -75,7 +76,7 @@ struct Args {
     #[arg(long)]
     gpu_backend: Option<String>,
 
-    /// 環境最適化プロファイル（auto / low-ram / balanced / max-speed / hybrid / gpu; 未指定時は VV_PROFILE）
+    /// 環境最適化プロファイル（auto / low-ram / balanced / max-speed / hybrid / gpu / dual; 未指定時は VV_PROFILE）
     #[arg(long)]
     profile: Option<String>,
 
@@ -105,6 +106,8 @@ struct ServeRequest {
     intonation: Option<f32>,
     #[serde(default)]
     volume: Option<f32>,
+    #[serde(default)]
+    device: Option<String>,
 }
 
 struct ProsodyOverride {
@@ -217,8 +220,11 @@ fn split_first_sentence(text: &str) -> Vec<&str> {
 }
 
 /// ストリーミング合成を実行し、各 PCM チャンク（24kHz or 48kHz / 16-bit LE / mono）を `on_pcm` へ渡す。
+/// `synth_secondary`（CPU エンジン）が指定された 2 文構成のテキストでは、
+/// 1 文目を `synth`（GPU）で即座にストリーミングしつつ、2 文目を CPU で同時並列にレンダリングする。
 fn synthesize_streaming<F>(
     synth: &Synthesizer<OpenJtalk>,
+    synth_secondary: Option<&Synthesizer<OpenJtalk>>,
     text: &str,
     style_id: StyleId,
     sample_rate: u32,
@@ -271,41 +277,89 @@ where
                 q0.post_phoneme_length = post;
             }
         }
-        let mut res0: anyhow::Result<()> = Ok(());
-        let mut q1_res = None;
-        std::thread::scope(|scope| {
-            let h1 = scope.spawn(|| synth.create_audio_query(p1, style_id));
-            res0 = (|| {
-                let stream = synth.unit_streaming_synthesis(&q0, style_id).perform()?;
-                let mut is_first_of_part = true;
-                for chunk in stream {
-                    let bytes = chunk?;
-                    let pcm = if is_first_of_part && bytes.len() >= 44 && &bytes[..4] == b"RIFF" {
-                        &bytes[44..]
-                    } else {
-                        &bytes[..]
-                    };
-                    is_first_of_part = false;
-                    emit_pcm(pcm)?;
-                }
-                Ok(())
-            })();
-            q1_res = Some(h1.join().expect("prefetch thread panicked"));
-        });
-        res0?;
-        let mut q1 = q1_res.unwrap()?;
-        apply_prosody(&mut q1, prosody);
-        let stream = synth.unit_streaming_synthesis(&q1, style_id).perform()?;
-        let mut is_first_of_part = true;
-        for chunk in stream {
-            let bytes = chunk?;
-            let pcm = if is_first_of_part && bytes.len() >= 44 && &bytes[..4] == b"RIFF" {
-                &bytes[44..]
-            } else {
-                &bytes[..]
-            };
-            is_first_of_part = false;
-            emit_pcm(pcm)?;
+        if let Some(cpu_synth) = synth_secondary {
+            // Dual CPU+GPU モード: 1 文目を GPU で即座に配信しつつ、2 文目を CPU で並列レンダリングする。
+            let mut res0: anyhow::Result<()> = Ok(());
+            let mut p1_res: Option<anyhow::Result<Vec<u8>>> = None;
+            std::thread::scope(|scope| {
+                let h1 = scope.spawn(|| -> anyhow::Result<Vec<u8>> {
+                    let mut q1 = cpu_synth.create_audio_query(p1, style_id)?;
+                    apply_prosody(&mut q1, prosody);
+                    let stream = cpu_synth.unit_streaming_synthesis(&q1, style_id).perform()?;
+                    let mut buf = Vec::new();
+                    let mut is_first_of_part = true;
+                    for chunk in stream {
+                        let bytes = chunk?;
+                        let pcm = if is_first_of_part && bytes.len() >= 44 && &bytes[..4] == b"RIFF"
+                        {
+                            &bytes[44..]
+                        } else {
+                            &bytes[..]
+                        };
+                        is_first_of_part = false;
+                        buf.extend_from_slice(pcm);
+                    }
+                    Ok(buf)
+                });
+                res0 = (|| {
+                    let stream = synth.unit_streaming_synthesis(&q0, style_id).perform()?;
+                    let mut is_first_of_part = true;
+                    for chunk in stream {
+                        let bytes = chunk?;
+                        let pcm = if is_first_of_part && bytes.len() >= 44 && &bytes[..4] == b"RIFF"
+                        {
+                            &bytes[44..]
+                        } else {
+                            &bytes[..]
+                        };
+                        is_first_of_part = false;
+                        emit_pcm(pcm)?;
+                    }
+                    Ok(())
+                })();
+                p1_res = Some(h1.join().expect("dual CPU worker panicked"));
+            });
+            res0?;
+            let p1_pcm = p1_res.unwrap()?;
+            emit_pcm(&p1_pcm)?;
+        } else {
+            let mut res0: anyhow::Result<()> = Ok(());
+            let mut q1_res = None;
+            std::thread::scope(|scope| {
+                let h1 = scope.spawn(|| synth.create_audio_query(p1, style_id));
+                res0 = (|| {
+                    let stream = synth.unit_streaming_synthesis(&q0, style_id).perform()?;
+                    let mut is_first_of_part = true;
+                    for chunk in stream {
+                        let bytes = chunk?;
+                        let pcm = if is_first_of_part && bytes.len() >= 44 && &bytes[..4] == b"RIFF"
+                        {
+                            &bytes[44..]
+                        } else {
+                            &bytes[..]
+                        };
+                        is_first_of_part = false;
+                        emit_pcm(pcm)?;
+                    }
+                    Ok(())
+                })();
+                q1_res = Some(h1.join().expect("prefetch thread panicked"));
+            });
+            res0?;
+            let mut q1 = q1_res.unwrap()?;
+            apply_prosody(&mut q1, prosody);
+            let stream = synth.unit_streaming_synthesis(&q1, style_id).perform()?;
+            let mut is_first_of_part = true;
+            for chunk in stream {
+                let bytes = chunk?;
+                let pcm = if is_first_of_part && bytes.len() >= 44 && &bytes[..4] == b"RIFF" {
+                    &bytes[44..]
+                } else {
+                    &bytes[..]
+                };
+                is_first_of_part = false;
+                emit_pcm(pcm)?;
+            }
         }
     } else {
         for (part_idx, part) in parts.into_iter().enumerate() {
@@ -555,12 +609,15 @@ fn resolve_threads(cli: u16, max_auto_threads: usize) -> u16 {
     (effective_cores * 3 / 4).clamp(1, max_auto_threads.max(1)) as u16
 }
 
-fn resolve_acceleration_mode(raw: &str) -> anyhow::Result<AccelerationMode> {
+fn resolve_acceleration_mode(raw: &str) -> anyhow::Result<(AccelerationMode, bool)> {
     match raw.trim().to_ascii_lowercase().as_str() {
-        "auto" => Ok(AccelerationMode::Auto),
-        "cpu" => Ok(AccelerationMode::Cpu),
-        "gpu" => Ok(AccelerationMode::Gpu),
-        other => anyhow::bail!("--device / VV_DEVICE は auto / cpu / gpu のみ対応しています: {other}"),
+        "auto" => Ok((AccelerationMode::Auto, false)),
+        "cpu" => Ok((AccelerationMode::Cpu, false)),
+        "gpu" => Ok((AccelerationMode::Gpu, false)),
+        "dual" => Ok((AccelerationMode::Auto, true)),
+        other => anyhow::bail!(
+            "--device / VV_DEVICE は auto / cpu / gpu / dual のみ対応しています: {other}"
+        ),
     }
 }
 
@@ -653,10 +710,14 @@ fn main() -> anyhow::Result<()> {
                 set_env_if_unset("VV_GPU_GFI", "1");
                 profile_default_device = "auto";
             }
+            "dual" => {
+                set_env_if_unset("VV_GPU_GFI", "0");
+                profile_default_device = "dual";
+            }
             "balanced" | "auto" => {}
             other => {
                 anyhow::bail!(
-                    "--profile / VV_PROFILE は auto / low-ram / balanced / max-speed / hybrid / gpu のみ対応しています: {other}"
+                    "--profile / VV_PROFILE は auto / low-ram / balanced / max-speed / hybrid / gpu / dual のみ対応しています: {other}"
                 );
             }
         }
@@ -670,7 +731,8 @@ fn main() -> anyhow::Result<()> {
     } else {
         profile_default_device.to_string()
     };
-    let accel_mode = resolve_acceleration_mode(&device_str)?;
+    let (accel_mode, want_dual) = resolve_acceleration_mode(&device_str)?;
+    let want_dual = want_dual || profile_name == "dual";
 
     let dict_dir = resolve_dict_dir(args.dict_dir);
     let vvm_paths = resolve_vvm_paths(args.vvm);
@@ -684,18 +746,42 @@ fn main() -> anyhow::Result<()> {
     let ojt = OpenJtalk::new(&dict_dir)
         .with_context(|| format!("Open JTalk 辞書のロード失敗: {:?}", dict_dir))?;
     let synth = Synthesizer::builder(ort)
-        .text_analyzer(ojt)
+        .text_analyzer(ojt.clone())
         .acceleration_mode(accel_mode)
         .cpu_num_threads(threads)
         .build()?;
+    let synth_cpu = if want_dual && synth.is_gpu_mode() {
+        Some(
+            Synthesizer::builder(ort)
+                .text_analyzer(ojt)
+                .acceleration_mode(AccelerationMode::Cpu)
+                .cpu_num_threads(threads)
+                .build()?,
+        )
+    } else {
+        if want_dual && !synth.is_gpu_mode() {
+            eprintln!("[bot_stream] dual mode requested but GPU unavailable; running CPU-only.");
+        }
+        drop(ojt);
+        None
+    };
     for vvm_path in &vvm_paths {
         let model = VoiceModelFile::open(vvm_path)
             .with_context(|| format!("VVM の読み込み失敗: {:?}", vvm_path))?;
         synth.load_voice_model(&model).perform()?;
+        if let Some(cpu_s) = synth_cpu.as_ref() {
+            cpu_s.load_voice_model(&model).perform()?;
+        }
         drop(model);
     }
     let default_style_id = StyleId::new(args.style_id);
-    let mode_label = if synth.is_gpu_mode() { "GPU" } else { "CPU" };
+    let mode_label = if synth_cpu.is_some() {
+        "DUAL(GPU+CPU)"
+    } else if synth.is_gpu_mode() {
+        "GPU"
+    } else {
+        "CPU"
+    };
     eprintln!(
         "[bot_stream] ready in {:.0} ms (mode={}, profile={}, style_id={}, threads={}, vvms={}, dict={})",
         t_load.elapsed().as_secs_f64() * 1000.0,
@@ -714,6 +800,7 @@ fn main() -> anyhow::Result<()> {
         let t_warm = Instant::now();
         match synthesize_streaming(
             &synth,
+            synth_cpu.as_ref(),
             "こんにちは、準備完了です。",
             default_style_id,
             sample_rate,
@@ -738,7 +825,7 @@ fn main() -> anyhow::Result<()> {
             if trimmed.is_empty() {
                 continue;
             }
-            let (text_owned, style_id, prosody_opt);
+            let (text_owned, style_id, prosody_opt, req_device);
             if trimmed.starts_with('{')
                 && let Ok(req) = serde_json::from_str::<ServeRequest>(trimmed)
             {
@@ -753,13 +840,28 @@ fn main() -> anyhow::Result<()> {
                     intonation: req.intonation,
                     volume: req.volume,
                 });
+                req_device = req.device;
             } else {
                 text_owned = trimmed.to_string();
                 style_id = default_style_id;
                 prosody_opt = None;
+                req_device = None;
             }
+            let (primary, secondary) = match req_device
+                .as_deref()
+                .map(|s| s.trim().to_ascii_lowercase())
+                .as_deref()
+            {
+                Some("cpu") => match synth_cpu.as_ref() {
+                    Some(cpu_s) => (cpu_s, None),
+                    None => (&synth, None),
+                },
+                Some("gpu") => (&synth, None),
+                _ => (&synth, synth_cpu.as_ref()),
+            };
             let result = synthesize_streaming(
-                &synth,
+                primary,
+                secondary,
                 &text_owned,
                 style_id,
                 sample_rate,
@@ -790,29 +892,104 @@ fn main() -> anyhow::Result<()> {
     if let Some(dir) = args.stdin_dir {
         std::fs::create_dir_all(&dir)?;
         let stdin = io::stdin();
-        for (idx, line) in stdin.lock().lines().enumerate() {
-            let line = line?;
-            let text = line.trim();
-            if text.is_empty() {
-                continue;
+        if let Some(cpu_s) = synth_cpu.as_ref() {
+            let lines: Vec<String> = stdin
+                .lock()
+                .lines()
+                .collect::<io::Result<Vec<_>>>()?
+                .into_iter()
+                .map(|l| l.trim().to_string())
+                .filter(|l| !l.is_empty())
+                .collect();
+            let next_idx = AtomicUsize::new(0);
+            let workers = [("GPU", &synth), ("CPU", cpu_s)];
+            let mut results: Vec<anyhow::Result<()>> = Vec::new();
+            std::thread::scope(|scope| {
+                let handles: Vec<_> = workers
+                    .into_iter()
+                    .map(|(label, worker_synth)| {
+                        let lines_ref = &lines;
+                        let next_ref = &next_idx;
+                        let dir_ref = &dir;
+                        scope.spawn(move || -> anyhow::Result<()> {
+                            loop {
+                                let i = next_ref.fetch_add(1, Ordering::Relaxed);
+                                if i >= lines_ref.len() {
+                                    break;
+                                }
+                                let mut pcm = Vec::new();
+                                let (ttfa, total, nbytes) = synthesize_streaming(
+                                    worker_synth,
+                                    None,
+                                    &lines_ref[i],
+                                    default_style_id,
+                                    sample_rate,
+                                    None,
+                                    |c| {
+                                        pcm.extend_from_slice(c);
+                                        Ok(())
+                                    },
+                                )?;
+                                let out = dir_ref.join(format!("{:04}.wav", i + 1));
+                                write_wav(&out, &pcm, sample_rate)?;
+                                let audio_ms = (nbytes / 2) as f64 / samples_per_ms;
+                                eprintln!(
+                                    "[bot_stream] #{:04} [{}] TTFA={:.1} ms | total={:.1} ms | audio={:.0} ms | -> {}",
+                                    i + 1,
+                                    label,
+                                    ttfa,
+                                    total,
+                                    audio_ms,
+                                    out.display()
+                                );
+                            }
+                            Ok(())
+                        })
+                    })
+                    .collect();
+                for h in handles {
+                    results.push(
+                        h.join()
+                            .map_err(|_| anyhow::anyhow!("batch worker thread panicked"))
+                            .and_then(|r| r),
+                    );
+                }
+            });
+            for r in results {
+                r?;
             }
-            let mut pcm = Vec::new();
-            let (ttfa, total, nbytes) =
-                synthesize_streaming(&synth, text, default_style_id, sample_rate, None, |c| {
-                    pcm.extend_from_slice(c);
-                    Ok(())
-                })?;
-            let out = dir.join(format!("{:04}.wav", idx + 1));
-            write_wav(&out, &pcm, sample_rate)?;
-            let audio_ms = (nbytes / 2) as f64 / samples_per_ms;
-            eprintln!(
-                "[bot_stream] #{:04} TTFA={:.1} ms | total={:.1} ms | audio={:.0} ms | -> {}",
-                idx + 1,
-                ttfa,
-                total,
-                audio_ms,
-                out.display()
-            );
+        } else {
+            for (idx, line) in stdin.lock().lines().enumerate() {
+                let line = line?;
+                let text = line.trim();
+                if text.is_empty() {
+                    continue;
+                }
+                let mut pcm = Vec::new();
+                let (ttfa, total, nbytes) = synthesize_streaming(
+                    &synth,
+                    None,
+                    text,
+                    default_style_id,
+                    sample_rate,
+                    None,
+                    |c| {
+                        pcm.extend_from_slice(c);
+                        Ok(())
+                    },
+                )?;
+                let out = dir.join(format!("{:04}.wav", idx + 1));
+                write_wav(&out, &pcm, sample_rate)?;
+                let audio_ms = (nbytes / 2) as f64 / samples_per_ms;
+                eprintln!(
+                    "[bot_stream] #{:04} TTFA={:.1} ms | total={:.1} ms | audio={:.0} ms | -> {}",
+                    idx + 1,
+                    ttfa,
+                    total,
+                    audio_ms,
+                    out.display()
+                );
+            }
         }
         return Ok(());
     }
@@ -825,12 +1002,19 @@ fn main() -> anyhow::Result<()> {
     if args.pcm_stdout {
         let stdout = io::stdout();
         let mut handle = stdout.lock();
-        let (ttfa, total, nbytes) =
-            synthesize_streaming(&synth, text, default_style_id, sample_rate, None, |c| {
+        let (ttfa, total, nbytes) = synthesize_streaming(
+            &synth,
+            synth_cpu.as_ref(),
+            text,
+            default_style_id,
+            sample_rate,
+            None,
+            |c| {
                 handle.write_all(c)?;
                 handle.flush()?;
                 Ok(())
-            })?;
+            },
+        )?;
         let audio_ms = (nbytes / 2) as f64 / samples_per_ms;
         eprintln!(
             "[bot_stream] PCM streamed: TTFA={:.1} ms | total={:.1} ms | audio={:.0} ms ({} bytes)",
@@ -839,11 +1023,18 @@ fn main() -> anyhow::Result<()> {
     } else {
         let out = args.out.unwrap_or_else(|| PathBuf::from("out.wav"));
         let mut pcm = Vec::new();
-        let (ttfa, total, nbytes) =
-            synthesize_streaming(&synth, text, default_style_id, sample_rate, None, |c| {
+        let (ttfa, total, nbytes) = synthesize_streaming(
+            &synth,
+            synth_cpu.as_ref(),
+            text,
+            default_style_id,
+            sample_rate,
+            None,
+            |c| {
                 pcm.extend_from_slice(c);
                 Ok(())
-            })?;
+            },
+        )?;
         write_wav(&out, &pcm, sample_rate)?;
         let audio_ms = (nbytes / 2) as f64 / samples_per_ms;
         eprintln!(

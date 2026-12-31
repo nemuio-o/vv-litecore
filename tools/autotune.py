@@ -273,12 +273,12 @@ def main() -> int:
     parser.add_argument("--runs", type=int, default=3)
     parser.add_argument("--target-ttfa-ms", type=float, default=40.0)
     parser.add_argument("--sample-rate", type=int, choices=[24000, 48000], default=24000)
-    parser.add_argument("--device", choices=["auto", "cpu", "gpu"], default="auto")
+    parser.add_argument("--device", choices=["auto", "cpu", "gpu", "dual"], default="auto")
     parser.add_argument("--gpu-backend", choices=["auto", "cuda", "dml"], default="auto")
     parser.add_argument("--gpu-device-id", type=int, default=None)
     parser.add_argument(
         "--profile",
-        choices=["auto", "low-ram", "balanced", "max-speed", "hybrid", "gpu"],
+        choices=["auto", "low-ram", "balanced", "max-speed", "hybrid", "gpu", "dual"],
         default="auto",
     )
     parser.add_argument("--out-env", type=Path, default=ROOT / "vv-ttfa.env")
@@ -313,9 +313,9 @@ def main() -> int:
     results: list[dict] = []
     cpu_results: list[dict] = []
 
-    want_cpu = args.device in ("auto", "cpu") or (args.device == "gpu" and not gpu_available)
-    if args.device == "gpu" and not gpu_available:
-        print("[autotune] WARNING: Requested GPU backend not available in loaded ORT; falling back to CPU.")
+    want_cpu = args.device in ("auto", "cpu") or (args.device in ("gpu", "dual") and not gpu_available)
+    if args.device in ("gpu", "dual") and not gpu_available:
+        print(f"[autotune] WARNING: Requested {args.device} mode requires GPU backend, not available in loaded ORT; falling back to CPU.")
 
     if want_cpu:
         cpu_profile = args.profile if args.profile in ("low-ram", "balanced", "max-speed") else "balanced"
@@ -382,25 +382,27 @@ def main() -> int:
                 cpu_results.append(r)
                 print_result(r)
 
-    want_gpu = gpu_available and args.device in ("auto", "gpu")
+    want_gpu = gpu_available and args.device in ("auto", "gpu", "dual")
     if want_gpu:
         gpu_threads = (
             min(cpu_results, key=lambda c: score_candidate(c, args.target_ttfa_ms))["threads"]
             if cpu_results
             else max(1, min(12, (cores * 3) // 4))
         )
-        gpu_modes = []
-        if args.profile == "hybrid":
-            gpu_modes = [("hybrid", "0")]
+        gpu_modes: list[tuple[str, str, str]] = []
+        if args.device == "dual" or args.profile == "dual":
+            gpu_modes = [("dual", "dual", "0")]
+        elif args.profile == "hybrid":
+            gpu_modes = [("gpu", "hybrid", "0")]
         elif args.profile == "gpu":
-            gpu_modes = [("gpu", "1")]
+            gpu_modes = [("gpu", "gpu", "1")]
         else:
-            gpu_modes = [("hybrid", "0"), ("gpu", "1")]
+            gpu_modes = [("gpu", "hybrid", "0"), ("gpu", "gpu", "1"), ("dual", "dual", "0")]
 
-        print(f"[autotune] Phase 3 GPU / Hybrid benchmark (threads={gpu_threads}, backend={args.gpu_backend}) ...")
-        for prof_name, gfi_flag in gpu_modes:
+        print(f"[autotune] Phase 3 GPU / Hybrid / Dual benchmark (threads={gpu_threads}, backend={args.gpu_backend}) ...")
+        for dev_mode, prof_name, gfi_flag in gpu_modes:
             env_cfg = {"VV_GPU_GFI": gfi_flag, "VV_TTFA_FORCE_STOP": "1"}
-            print(f"  Testing gpu profile={prof_name} (VV_GPU_GFI={gfi_flag}) ...", flush=True)
+            print(f"  Testing device={dev_mode} profile={prof_name} (VV_GPU_GFI={gfi_flag}) ...", flush=True)
             try:
                 r = run_candidate(
                     args.bin,
@@ -408,7 +410,7 @@ def main() -> int:
                     args.vvm,
                     args.dict_dir,
                     args.style_id,
-                    "gpu",
+                    dev_mode,
                     prof_name,
                     gpu_threads,
                     args.gpu_backend,
@@ -419,7 +421,7 @@ def main() -> int:
                 results.append(r)
                 print_result(r)
             except Exception as exc:
-                print(f"    -> skipped (GPU init failed): {exc}")
+                print(f"    -> skipped ({dev_mode}/{prof_name} init failed): {exc}")
 
     if not results:
         print("Error: no benchmark candidates succeeded.", file=sys.stderr)
@@ -445,7 +447,7 @@ def main() -> int:
         env_lines.append(f"VV_TTFA_DECODE_THREADS={wenv['VV_TTFA_DECODE_THREADS']}")
     if "VV_TTFA_NO_CPU_ARENA" in wenv:
         env_lines.append(f"VV_TTFA_NO_CPU_ARENA={wenv['VV_TTFA_NO_CPU_ARENA']}")
-    if wdev == "gpu":
+    if wdev in ("gpu", "dual"):
         env_lines.append(f"VV_GPU_BACKEND={args.gpu_backend}")
         if args.gpu_device_id is not None:
             env_lines.append(f"VV_GPU_DEVICE_ID={args.gpu_device_id}")

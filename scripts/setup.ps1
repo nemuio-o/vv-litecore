@@ -4,7 +4,7 @@
     [switch]$SkipDownload,
     [ValidateSet("auto", "cpu", "cuda", "directml")]
     [string]$Device = "cpu",
-    [ValidateSet("auto", "low-ram", "balanced", "max-speed", "hybrid", "gpu")]
+    [ValidateSet("auto", "low-ram", "balanced", "max-speed", "hybrid", "gpu", "dual")]
     [string]$Profile = "auto",
     [Nullable[int]]$GpuDeviceId = $null,
     [string]$OrtLib = "",
